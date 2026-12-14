@@ -860,20 +860,33 @@ class AuditLog(models.Model):
 
 class TrainingFile(models.Model):
     """
-    Uploaded training files and materials managed by LMS Administrators.
-    Stores raw source training documents (Word, PDF, PPTX, Images, etc.) preserving
-    original nested directory paths and calculating SHA-256 checksums to prevent duplicates.
+    Uploaded training files and external web training materials managed by LMS Administrators.
+    Stores either a raw source training document (Word, PDF, PPTX, Images, etc.) OR a fixed
+    allowlisted external HTTPS web training URL (mutually exclusive via XOR constraint).
     Kept separate from learner courses, modules, and lessons.
     """
+    ALLOWED_EXTERNAL_URLS = (
+        "https://people-prime-bd-desk-preview.mehertalentdesk.workers.dev/training",
+    )
+
     file = models.FileField(
         upload_to=training_file_upload_path,
         validators=[validate_learning_material_file],
-        help_text="Uploaded training file stored in local/cloud media storage",
+        null=True,
+        blank=True,
+        help_text="Uploaded training file stored in local/cloud media storage (mutually exclusive with external_url)",
+    )
+    external_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Fixed HTTPS URL for external web training material (mutually exclusive with file)",
     )
     filename = models.CharField(
         max_length=255,
         db_index=True,
-        help_text="Original filename (e.g. '0. About People Prime.docx')",
+        help_text="Original filename or external training title (e.g. '0. About People Prime.docx' or 'BD Desk Training')",
     )
     relative_path = models.CharField(
         max_length=500,
@@ -885,15 +898,18 @@ class TrainingFile(models.Model):
     file_type = models.CharField(
         max_length=30,
         db_index=True,
-        help_text="Normalized file extension or category (e.g. 'DOCX', 'PDF', 'PNG')",
+        help_text="Normalized file extension or category (e.g. 'DOCX', 'PDF', 'PNG', 'EXTERNAL_URL')",
     )
     file_size = models.PositiveBigIntegerField(
-        help_text="File size in bytes",
+        default=0,
+        help_text="File size in bytes (0 for external web training URLs)",
     )
     checksum = models.CharField(
         max_length=64,
+        blank=True,
+        default="",
         db_index=True,
-        help_text="SHA-256 cryptographic digest of file contents to detect and prevent duplicates",
+        help_text="SHA-256 cryptographic digest of physical uploaded file contents (blank for external web training URLs)",
     )
     uploaded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -911,6 +927,37 @@ class TrainingFile(models.Model):
         ordering = ["relative_path", "filename"]
         verbose_name = "Training Material File"
         verbose_name_plural = "Training Material Files"
+        constraints = [
+            models.CheckConstraint(
+                name="trainingfile_file_xor_external_url",
+                check=(
+                    (models.Q(file__isnull=False) & ~models.Q(file="") & models.Q(external_url=""))
+                    | ((models.Q(file__isnull=True) | models.Q(file="")) & ~models.Q(external_url=""))
+                ),
+            ),
+        ]
+
+    @property
+    def is_external_url(self):
+        return bool((self.external_url or "").strip())
+
+    def clean(self):
+        super().clean()
+        has_file = bool(self.file and getattr(self.file, "name", ""))
+        has_url = bool((self.external_url or "").strip())
+        if has_file == has_url:
+            raise ValidationError(
+                "A TrainingFile must have exactly one of an uploaded file or an external_url."
+            )
+        if has_url:
+            normalized_url = self.external_url.strip()
+            if normalized_url not in self.ALLOWED_EXTERNAL_URLS:
+                raise ValidationError(
+                    {"external_url": "Only the approved BD Desk HTTPS training URL is permitted."}
+                )
+            self.external_url = normalized_url
+            self.checksum = ""
+            self.file_size = 0
 
     def __str__(self):
         return self.relative_path or self.filename

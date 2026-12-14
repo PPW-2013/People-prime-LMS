@@ -78,7 +78,7 @@ class AdminAIQuestionMaterialsView(APIView):
 
         for mapping in mappings:
             tf = mapping.training_file
-            if not tf:
+            if not tf or tf.is_external_url:
                 continue
 
             # Deduplicate the same physical file if mapped multiple times across submodules

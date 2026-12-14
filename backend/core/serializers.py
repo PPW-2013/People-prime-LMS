@@ -2130,6 +2130,8 @@ class TrainingFileSerializer(serializers.ModelSerializer):
             "file_type",
             "file_size",
             "checksum",
+            "external_url",
+            "is_external_url",
             "uploaded_by",
             "uploaded_by_username",
             "uploaded_at",
@@ -2142,6 +2144,8 @@ class TrainingFileSerializer(serializers.ModelSerializer):
             "file_type",
             "file_size",
             "checksum",
+            "external_url",
+            "is_external_url",
             "uploaded_by",
             "uploaded_by_username",
             "uploaded_at",
@@ -2149,6 +2153,8 @@ class TrainingFileSerializer(serializers.ModelSerializer):
         ]
 
     def get_download_url(self, obj):
+        if obj.is_external_url:
+            return None
         request = self.context.get("request")
         url = f"/api/admin/training-files/{obj.id}/download/"
         if request:
@@ -2210,6 +2216,8 @@ class TrainingFileMappingSerializer(serializers.ModelSerializer):
     file_type = serializers.ReadOnlyField(source="training_file.file_type")
     file_size = serializers.ReadOnlyField(source="training_file.file_size")
     relative_path = serializers.ReadOnlyField(source="training_file.relative_path")
+    external_url = serializers.ReadOnlyField(source="training_file.external_url", default="")
+    is_external_url = serializers.ReadOnlyField(source="training_file.is_external_url", default=False)
     download_url = serializers.SerializerMethodField()
     cluster_name = serializers.ReadOnlyField(source="cluster.name", default=None)
     cluster_code = serializers.ReadOnlyField(source="cluster.code", default=None)
@@ -2227,6 +2235,8 @@ class TrainingFileMappingSerializer(serializers.ModelSerializer):
             "file_type",
             "file_size",
             "relative_path",
+            "external_url",
+            "is_external_url",
             "download_url",
             "cluster",
             "cluster_name",
@@ -2248,6 +2258,8 @@ class TrainingFileMappingSerializer(serializers.ModelSerializer):
             "file_type",
             "file_size",
             "relative_path",
+            "external_url",
+            "is_external_url",
             "download_url",
             "cluster_name",
             "cluster_code",

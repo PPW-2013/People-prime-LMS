@@ -2,6 +2,7 @@ import { useState, useRef, useMemo, useEffect } from "react";
 import { apiClient, getTrainingFileDownloadUrl } from "../../../services/api";
 import ActionMenu from "../../../components/common/ActionMenu";
 import SecurePdfViewer from "../../../components/common/SecurePdfViewer";
+import ExternalTrainingViewer from "../../../components/common/ExternalTrainingViewer";
 import BatchUploadReportModal from "../../../components/common/BatchUploadReportModal";
 
 const UPLOAD_HISTORY_KEY = "lms_admin_upload_batches";
@@ -181,9 +182,48 @@ export default function MaterialRepositoryView({
     });
   }, [subView, courseFiles, unassignedFiles, files, searchQuery, typeFilter]);
 
+  // Add fixed BD Desk External Web Training URL to central repository
+  const [addingExternalUrl, setAddingExternalUrl] = useState(false);
+  const handleAddBdDeskTraining = async () => {
+    setAddingExternalUrl(true);
+    setError(null);
+    setSuccessMessage("");
+    try {
+      const res = await apiClient("/admin/training-files/add-external-url/", {
+        method: "POST",
+        body: {
+          filename: "BD Desk Training",
+          external_url: "https://people-prime-bd-desk-preview.mehertalentdesk.workers.dev/training",
+        },
+      });
+      setSuccessMessage(
+        res?.created
+          ? 'Added "BD Desk Training" (External Web Training) to the repository. Attach it to a module to assign it.'
+          : '"BD Desk Training" is already in the repository.'
+      );
+      if (onUploadSuccess) {
+        onUploadSuccess();
+      }
+    } catch (err) {
+      setError(err.message || "Failed to add BD Desk Training.");
+    } finally {
+      setAddingExternalUrl(false);
+    }
+  };
+
   // File Preview Handler
   const handlePreviewFile = (file) => {
     const fileType = (file.file_type || "").toUpperCase();
+    if (file.is_external_url || fileType === "EXTERNAL_URL") {
+      setPreviewingFile({
+        id: file.id,
+        filename: file.filename,
+        fileType: "EXTERNAL_URL",
+        is_external_url: true,
+        external_url: file.external_url,
+      });
+      return;
+    }
     const downloadUrl = getTrainingFileDownloadUrl(file.id);
     const isDirectPreviewable = ["PDF", "DOCX", "DOC", "PPT", "PPTX", "PNG", "JPG", "JPEG", "WEBP", "GIF"].includes(fileType);
 
@@ -759,6 +799,16 @@ export default function MaterialRepositoryView({
           >
             Upload Single Files
           </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={isUploading || addingExternalUrl}
+            onClick={handleAddBdDeskTraining}
+            style={{ fontSize: "12px", padding: "6px 12px" }}
+            title="Register the approved BD Desk External Web Training URL in the repository"
+          >
+            {addingExternalUrl ? "Adding..." : "+ Add BD Desk Training"}
+          </button>
         </div>
       </div>
 
@@ -1143,7 +1193,7 @@ export default function MaterialRepositoryView({
                                   </svg>
                                 ),
                                 onClick: () => handlePreviewFile(f),
-                                title: ["PDF", "DOCX", "DOC", "PPT", "PPTX", "PNG", "JPG", "JPEG", "WEBP", "GIF"].includes((f.file_type || "").toUpperCase())
+                                title: ["PDF", "DOCX", "DOC", "PPT", "PPTX", "EXTERNAL_URL", "PNG", "JPG", "JPEG", "WEBP", "GIF"].includes((f.file_type || "").toUpperCase())
                                   ? "Preview file directly"
                                   : "Preview unavailable for this format",
                               },
@@ -1300,6 +1350,11 @@ export default function MaterialRepositoryView({
                     Direct inline preview is not supported for <strong>{previewingFile.fileType}</strong> documents, and downloads are restricted across the LMS.
                   </p>
                 </div>
+              ) : previewingFile.is_external_url || previewingFile.fileType === "EXTERNAL_URL" ? (
+                <ExternalTrainingViewer
+                  url={previewingFile.external_url}
+                  title={previewingFile.filename}
+                />
               ) : ["PNG", "JPG", "JPEG", "WEBP", "GIF"].includes(previewingFile.fileType) ? (
                 <img
                   src={previewingFile.url}

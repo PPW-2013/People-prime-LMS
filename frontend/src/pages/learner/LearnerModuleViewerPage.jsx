@@ -3,6 +3,7 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { useAuth } from "../../hooks/useAuth";
 import { apiClient } from "../../services/api";
 import SecurePdfViewer from "../../components/common/SecurePdfViewer";
+import ExternalTrainingViewer from "../../components/common/ExternalTrainingViewer";
 
 /**
  * LearnerModuleViewerPage Component
@@ -380,6 +381,11 @@ export default function LearnerModuleViewerPage() {
               </button>
             )}
           </div>
+        ) : activeFile && (activeFile.is_external_url || (activeFile.file_type || "").toUpperCase() === "EXTERNAL_URL") ? (
+          <ExternalTrainingViewer
+            url={activeFile.external_url}
+            title={activeFile.filename || "BD Desk Training"}
+          />
         ) : activeFile && rawFileUrl ? (
           ["PNG", "JPG", "JPEG", "WEBP", "GIF"].includes((activeFile.file_type || "").toUpperCase()) ? (
             <div

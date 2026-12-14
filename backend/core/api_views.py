@@ -1607,9 +1607,11 @@ class ModuleViewSet(viewsets.ModelViewSet):
                 "filename": tf.filename,
                 "file_type": tf.file_type,
                 "file_size": tf.file_size,
+                "external_url": tf.external_url,
+                "is_external_url": tf.is_external_url,
                 "category": m.category,
                 "notes": m.notes,
-                "download_url": f"/api/modules/{module.id}/download-material/{tf.id}/",
+                "download_url": None if tf.is_external_url else f"/api/modules/{module.id}/download-material/{tf.id}/",
             })
 
         return Response(results, status=status.HTTP_200_OK)
@@ -2001,9 +2003,11 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
                 "filename": tf.filename,
                 "file_type": tf.file_type,
                 "file_size": tf.file_size,
+                "external_url": tf.external_url,
+                "is_external_url": tf.is_external_url,
                 "category": m.category,
                 "notes": m.notes,
-                "download_url": f"/api/submodules/{submodule.id}/download-material/{tf.id}/",
+                "download_url": None if tf.is_external_url else f"/api/submodules/{submodule.id}/download-material/{tf.id}/",
             })
 
         return Response(results, status=status.HTTP_200_OK)
@@ -2322,9 +2326,11 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
                 "filename": tf.filename,
                 "file_type": tf.file_type,
                 "file_size": tf.file_size,
+                "external_url": tf.external_url,
+                "is_external_url": tf.is_external_url,
                 "category": m.category,
                 "notes": m.notes,
-                "download_url": f"/api/submodules/{submodule.id}/download-material/{tf.id}/",
+                "download_url": None if tf.is_external_url else f"/api/submodules/{submodule.id}/download-material/{tf.id}/",
             })
 
         return Response(results, status=status.HTTP_200_OK)
@@ -7520,6 +7526,69 @@ class TrainingFileViewSet(viewsets.ModelViewSet):
             "failed": failed_files,
         }, status=status.HTTP_201_CREATED if created_files else status.HTTP_200_OK)
 
+    @action(detail=False, methods=["post"], url_path="add-external-url")
+    def add_external_url(self, request):
+        """
+        Admin-only endpoint to register an approved external web training URL
+        (currently restricted to the fixed BD Desk HTTPS training URL) in the
+        central TrainingFile repository.
+        Deduplicates by external_url without writing URL hashes to checksum.
+        """
+        raw_url = (request.data.get("external_url") or "").strip()
+        title = (request.data.get("filename") or request.data.get("title") or "BD Desk Training").strip()
+
+        if not raw_url:
+            return Response(
+                {"error": "external_url is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if raw_url not in TrainingFile.ALLOWED_EXTERNAL_URLS:
+            return Response(
+                {"error": "Only the approved BD Desk HTTPS training URL is permitted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not title:
+            title = "BD Desk Training"
+
+        existing = TrainingFile.objects.filter(external_url=raw_url).first()
+        if existing:
+            serializer = self.get_serializer(existing, context={"request": request})
+            return Response(
+                {"created": False, "material": serializer.data},
+                status=status.HTTP_200_OK,
+            )
+
+        with transaction.atomic():
+            tf = TrainingFile(
+                file=None,
+                external_url=raw_url,
+                filename=title[:255],
+                relative_path="",
+                file_type="EXTERNAL_URL",
+                file_size=0,
+                checksum="",
+                uploaded_by=request.user,
+            )
+            tf.full_clean()
+            tf.save()
+            _log_audit(
+                request,
+                AuditAction.CREATE,
+                "TrainingFile",
+                tf.id,
+                {
+                    "filename": tf.filename,
+                    "file_type": tf.file_type,
+                    "external_url": tf.external_url,
+                },
+            )
+
+        serializer = self.get_serializer(tf, context={"request": request})
+        return Response(
+            {"created": True, "material": serializer.data},
+            status=status.HTTP_201_CREATED,
+        )
+
     @xframe_options_sameorigin
     @action(detail=True, methods=["get"], url_path="download")
     def download_file(self, request, pk=None):
@@ -7538,6 +7607,15 @@ class TrainingFileViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Direct file downloads are disabled across the LMS. Only inline viewing is permitted.")
 
         training_file = self.get_object()
+        if training_file.is_external_url:
+            return Response(
+                {
+                    "error": "External web training materials are opened via their external URL rather than file download.",
+                    "external_url": training_file.external_url,
+                    "file_type": training_file.file_type,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not training_file.file:
             raise Http404("The requested file was not found on the server storage.")
         try:
