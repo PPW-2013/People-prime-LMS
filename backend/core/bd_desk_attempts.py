@@ -28,7 +28,7 @@ def reply(data, payload, status=200, error=None):
 
 
 def validate_envelope(data):
-    if data.get("schema_version") != 2 or (data.get("from_agent"), data.get("to_agent")) != ("bd-training", "lms"):
+    if data.get("schema_version") not in (2, "2") or (data.get("from_agent"), data.get("to_agent")) != ("bd-training", "lms"):
         raise Rejected("Unsupported BD Training handoff.")
     for field in ("trace_id", "attempt_id", "requisition_id"):
         value = data.get(field)

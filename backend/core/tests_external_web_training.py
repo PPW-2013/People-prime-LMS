@@ -407,6 +407,7 @@ class BDDeskPhase2IntegrationTests(APITestCase):
         self.assertFalse(self._post_webhook(fail).data["payload"]["passed"])
         locked = self._post_webhook(second)
         self.assertEqual((locked.status_code, locked.data["status"], locked.data["attempt_id"]), (409, "NACK", "c"))
+        self.assertEqual(locked.data["schema_version"], 2)
         retry = envelope(token, "b", score=4)
         self.assertEqual(self._post_webhook(retry).data["payload"]["passed_assessments"], ["lesson-01"])
         self.assertEqual(self._post_webhook(second).status_code, 201)
@@ -477,7 +478,7 @@ class BDDeskPhase2IntegrationTests(APITestCase):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         signing_key = Ed25519PrivateKey.generate()
         public = base64.b64encode(signing_key.public_key().public_bytes_raw()).decode()
-        body = envelope(self.launch())
+        body = {**envelope(self.launch()), "schema_version": "2"}
         with override_settings(BD_DESK_WEBHOOK_PUBLIC_KEY=public):
             self.assertEqual(self._post_webhook(body).status_code, 403)
             for path in ("progress", "assessment-results"):
@@ -487,6 +488,7 @@ class BDDeskPhase2IntegrationTests(APITestCase):
                 result = self.client.post(f"/api/integrations/bd-desk/{path}/", data=raw, content_type="application/json",
                     HTTP_X_BD_DESK_TIMESTAMP=ts, HTTP_X_BD_DESK_SIGNATURE="ed25519=" + signature)
                 self.assertIn(result.status_code, (200, 201))
+                self.assertEqual(result.data["schema_version"], "2")
 
 
 from django.test import TransactionTestCase
