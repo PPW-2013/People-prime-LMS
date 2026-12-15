@@ -1,5 +1,7 @@
 import { useState } from "react";
 import ActionMenu from "../../../components/common/ActionMenu";
+import { APPROVED_BD_DESK_URL } from "../../../components/common/ExternalTrainingViewer";
+import BdDeskLaunchDialog from "../../../components/common/BdDeskLaunchDialog";
 
 /**
  * CourseLevelsFirstView Component
@@ -59,12 +61,27 @@ export default function CourseLevelsFirstView({
 
   const [moduleSearch, setModuleSearch] = useState("");
   const [moduleStatusFilter, setModuleStatusFilter] = useState("ALL");
+  const [bdDeskLaunchUrl, setBdDeskLaunchUrl] = useState(null);
 
   // Sorted levels list
   const sortedLevels = [...courseLevels].sort((a, b) => (a.order || 0) - (b.order || 0));
 
   // Handler to open module in a new tab across Admin, Trainer, and Learner
   const handleOpenModuleInNewTab = (courseId, moduleId) => {
+    const mod = modules.find((m) => m.id === moduleId);
+    const modExtUrl = (mod?.external_training_url || "").trim();
+    const mappedExtUrl = (
+      mappings.find(
+        (mp) =>
+          mp.module === moduleId &&
+          (mp.is_external_url || (mp.file_type || "").toUpperCase() === "EXTERNAL_URL")
+      )?.external_url || ""
+    ).trim();
+    const resolvedExtUrl = modExtUrl || mappedExtUrl;
+    if (resolvedExtUrl === APPROVED_BD_DESK_URL) {
+      setBdDeskLaunchUrl(APPROVED_BD_DESK_URL);
+      return;
+    }
     const query = courseId
       ? `?courseId=${courseId}&moduleId=${moduleId}`
       : `?moduleId=${moduleId}`;
@@ -393,6 +410,11 @@ export default function CourseLevelsFirstView({
             </div>
           )}
         </div>
+        <BdDeskLaunchDialog
+          open={Boolean(bdDeskLaunchUrl)}
+          url={bdDeskLaunchUrl}
+          onClose={() => setBdDeskLaunchUrl(null)}
+        />
       </div>
     );
   }

@@ -171,6 +171,7 @@ class ModuleSerializer(serializers.ModelSerializer):
         default=0,
         allow_null=True,
     )
+    external_training_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Module
@@ -187,6 +188,7 @@ class ModuleSerializer(serializers.ModelSerializer):
             "status",
             "created_by",
             "created_by_username",
+            "external_training_url",
             "created_at",
             "updated_at",
         ]
@@ -196,6 +198,7 @@ class ModuleSerializer(serializers.ModelSerializer):
             "level_name",
             "created_by",
             "created_by_username",
+            "external_training_url",
             "created_at",
             "updated_at",
         ]
@@ -206,6 +209,22 @@ class ModuleSerializer(serializers.ModelSerializer):
                 message="A module with this order number already exists in the selected level.",
             ),
         ]
+
+    def get_external_training_url(self, obj):
+        bd_desk_url = TrainingFile.ALLOWED_EXTERNAL_URLS[0]
+        if hasattr(obj, "_approved_external_url"):
+            url = (obj._approved_external_url or "").strip()
+            return url if url == bd_desk_url else None
+        url = (
+            TrainingFileMapping.objects.filter(
+                Q(module_id=obj.pk) | Q(submodule__module_id=obj.pk),
+                training_file__external_url=bd_desk_url,
+            )
+            .order_by("id")
+            .values_list("training_file__external_url", flat=True)
+            .first()
+        )
+        return url if url == bd_desk_url else None
 
     def validate(self, attrs):
         attrs = super().validate(attrs)

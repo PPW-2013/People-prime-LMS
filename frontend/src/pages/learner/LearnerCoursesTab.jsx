@@ -2,6 +2,8 @@ import { useEffect, useState, useCallback, useMemo } from "react";
 import { apiClient } from "../../services/api";
 import { useAuth } from "../../hooks/useAuth";
 import LearnerCourseReader from "./LearnerCourseReader";
+import { APPROVED_BD_DESK_URL } from "../../components/common/ExternalTrainingViewer";
+import BdDeskLaunchDialog from "../../components/common/BdDeskLaunchDialog";
 
 export default function LearnerCoursesTab({ initialSelectedCourse = null, onClearSelectedCourse = null }) {
   const { user, activePortal } = useAuth();
@@ -12,7 +14,8 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
   const [modules, setModules] = useState([]);
   const [learnerProgressData, setLearnerProgressData] = useState(null);
   const [selectedCourse, setSelectedCourse] = useState(initialSelectedCourse);
-  const [selectedLevel, setSelectedLevel] = useState(null); // active level object for drill-down
+  const [selectedLevel, setSelectedLevel] = useState(null);
+  const [bdDeskLaunchUrl, setBdDeskLaunchUrl] = useState(null); // active level object for drill-down
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -162,6 +165,10 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
       .sort((a, b) => (a.order || 0) - (b.order || 0));
 
     const openModuleViewer = (mod) => {
+      if ((mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
+        setBdDeskLaunchUrl(APPROVED_BD_DESK_URL);
+        return;
+      }
       const targetCourseId = parentCourse?.id || mod.course || "";
       const query = targetCourseId
         ? `?courseId=${targetCourseId}&moduleId=${mod.id}`
@@ -288,6 +295,11 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
             })}
           </div>
         )}
+        <BdDeskLaunchDialog
+          open={Boolean(bdDeskLaunchUrl)}
+          url={bdDeskLaunchUrl}
+          onClose={() => setBdDeskLaunchUrl(null)}
+        />
       </div>
     );
   }

@@ -1,6 +1,8 @@
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { apiClient } from "../../services/api";
 import { useAuth } from "../../hooks/useAuth";
+import { APPROVED_BD_DESK_URL } from "../../components/common/ExternalTrainingViewer";
+import BdDeskLaunchDialog from "../../components/common/BdDeskLaunchDialog";
 
 /**
  * TrainerCoursesTab Component
@@ -81,7 +83,14 @@ export default function TrainerCoursesTab() {
       .sort((a, b) => (a.order || 0) - (b.order || 0));
   }, [courseLevels, isAdminPreview, publishedCourseIds, publishedModules]);
 
+  const [bdDeskLaunchUrl, setBdDeskLaunchUrl] = useState(null);
+
   const handleOpenModule = (courseId, moduleId) => {
+    const mod = publishedModules.find((m) => m.id === moduleId);
+    if ((mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
+      setBdDeskLaunchUrl(APPROVED_BD_DESK_URL);
+      return;
+    }
     const query = courseId
       ? `?courseId=${courseId}&moduleId=${moduleId}`
       : `?moduleId=${moduleId}`;
@@ -214,6 +223,11 @@ export default function TrainerCoursesTab() {
             ))}
           </div>
         )}
+        <BdDeskLaunchDialog
+          open={Boolean(bdDeskLaunchUrl)}
+          url={bdDeskLaunchUrl}
+          onClose={() => setBdDeskLaunchUrl(null)}
+        />
       </div>
     );
   }

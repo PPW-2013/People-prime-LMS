@@ -837,11 +837,23 @@ class ModuleViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        from django.db.models import OuterRef, Subquery
+
         qs = _scope_module_qs(self.request.user)
         level_id = self.request.query_params.get("level") or self.request.query_params.get("level_id")
         if level_id:
             qs = qs.filter(level_id=level_id)
-        return qs
+
+        bd_desk_url = TrainingFile.ALLOWED_EXTERNAL_URLS[0]
+        approved_ext_subquery = (
+            TrainingFileMapping.objects.filter(
+                Q(module_id=OuterRef("pk")) | Q(submodule__module_id=OuterRef("pk")),
+                training_file__external_url=bd_desk_url,
+            )
+            .order_by("id")
+            .values("training_file__external_url")[:1]
+        )
+        return qs.annotate(_approved_external_url=Subquery(approved_ext_subquery))
 
     def _require_admin(self):
         if _get_role(self.request.user) != User.Role.ADMIN:
