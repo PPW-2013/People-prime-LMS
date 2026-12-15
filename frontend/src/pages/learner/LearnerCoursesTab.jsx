@@ -274,12 +274,11 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                       paddingTop: "12px",
                       borderTop: "1px solid var(--border-color)",
                       display: "flex",
-                      justifyContent: "space-between",
+                      justifyContent: "flex-end",
                       alignItems: "center",
                       fontSize: "12px",
                     }}
                   >
-                    <span style={{ color: "var(--text-muted)" }}>Module #{mod.order || mod.id}</span>
                     <span style={{ color: "var(--accent-secondary)", fontWeight: "600" }}>
                       Start Learning &rarr;
                     </span>
@@ -432,18 +431,15 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                 }}
               >
                 <div>
-                  {/* Top Badge: Course / Category Name */}
+                  {/* Top Badge: Module Count */}
                   <div
                     style={{
                       display: "flex",
-                      justifyContent: "space-between",
+                      justifyContent: "flex-end",
                       alignItems: "center",
-                      marginBottom: "14px",
+                      marginBottom: "10px",
                     }}
                   >
-                    <span className="badge badge-purple" style={{ fontSize: "11px" }}>
-                      {categoryName}
-                    </span>
                     <span
                       className={`badge ${totalModules > 0 ? "badge-success" : "badge-secondary"}`}
                       style={{ fontSize: "11px" }}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-const APPROVED_BD_DESK_URL =
+export const APPROVED_BD_DESK_URL =
   "https://people-prime-bd-desk-preview.mehertalentdesk.workers.dev/training";
 
 /**

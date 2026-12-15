@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { apiClient, getTrainingFileDownloadUrl } from "../../../services/api";
+import { APPROVED_BD_DESK_URL } from "../../../components/common/ExternalTrainingViewer";
 
 const CATEGORY_COLORS = {
   PRIMARY_INSTRUCTIONAL: "badge-primary",
@@ -67,10 +68,21 @@ export default function LessonMaterialsPanel({
   };
 
   const handlePreview = (mapping) => {
+    const fileType = (mapping.file_type || mapping.training_file_detail?.file_type || "").toUpperCase();
+    const isExternal = Boolean(mapping.is_external_url) || fileType === "EXTERNAL_URL";
+    if (isExternal) {
+      const extUrl = (mapping.external_url || mapping.training_file_detail?.external_url || "").trim();
+      if (extUrl === APPROVED_BD_DESK_URL) {
+        window.open(extUrl, "_blank", "noopener,noreferrer");
+      } else {
+        setError("External training URL is not in the approved allowlist.");
+      }
+      return;
+    }
     const fileId = mapping.training_file_id || mapping.file_id || mapping.training_file;
     const fileName = mapping.filename || mapping.training_file_detail?.filename || `File #${fileId}`;
     if (fileId) {
-      window.open(`/viewer?fileId=${fileId}&title=${encodeURIComponent(fileName)}`, "_blank");
+      window.open(`/viewer?fileId=${fileId}&title=${encodeURIComponent(fileName)}`, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -176,9 +188,9 @@ export default function LessonMaterialsPanel({
                     className="btn btn-secondary"
                     onClick={() => handlePreview(m)}
                     style={{ padding: "2px 8px", fontSize: "11px" }}
-                    title="Preview file in browser"
+                    title="Open training material"
                   >
-                    Preview
+                    Open
                   </button>
                   <button
                     type="button"
