@@ -630,6 +630,12 @@ class ModuleAssessmentAttempt(models.Model):
         blank=True,
         help_text="Timestamp when this attempt was completed.",
     )
+    external_passed = models.BooleanField(null=True, blank=True)
+    external_launch_seq = models.PositiveBigIntegerField(
+        null=True,
+        blank=True,
+        help_text="Latest accepted launch sequence for external BD Desk assessment results (NULL for regular LMS attempts).",
+    )
 
     class Meta:
         ordering = ["learner", "module", "-attempt_number"]
@@ -642,6 +648,69 @@ class ModuleAssessmentAttempt(models.Model):
 
     def __str__(self):
         return f"{self.learner.username} - {self.module.name} (Attempt {self.attempt_number}): {self.score}/{self.total_possible}"
+
+
+class BDDeskAttempt(models.Model):
+    learner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    module = models.ForeignKey(Module, on_delete=models.CASCADE)
+    assessment_id = models.CharField(max_length=16)
+    attempt_id = models.CharField(max_length=128)
+    trace_id = models.CharField(max_length=128)
+    score = models.PositiveSmallIntegerField()
+    total = models.PositiveSmallIntegerField()
+    mandatory_passed = models.BooleanField(null=True)
+    passed = models.BooleanField()
+    completed_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["learner", "module", "attempt_id"], name="unique_bd_attempt")]
+
+
+class ExternalLaunchCounter(models.Model):
+    """
+    Monotonically increasing per-(learner, module) launch sequence counter for
+    external web training launches (e.g. BD Desk). Prevents older sessions from
+    overwriting newer assessment results.
+    """
+    learner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="external_launch_counters",
+    )
+    module = models.ForeignKey(
+        Module,
+        on_delete=models.CASCADE,
+        related_name="external_launch_counters",
+    )
+    last_seq = models.PositiveBigIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["learner", "module"],
+                name="unique_external_launch_counter",
+            ),
+        ]
+
+    def __str__(self):
+        return f"LaunchCounter(learner={self.learner_id}, module={self.module_id}, seq={self.last_seq})"
+
+
+class ExternalWebhookEvent(models.Model):
+    """
+    Replay-proof idempotency ledger for processed external webhook event IDs.
+    Not an assessment history table; stores only event deduplication metadata.
+    """
+    event_id = models.CharField(max_length=128, unique=True)
+    source = models.CharField(max_length=40, default="BD_DESK")
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-received_at"]
+
+    def __str__(self):
+        return f"{self.source}:{self.event_id}"
 
 
 class ModuleQuestionResponse(models.Model):

@@ -274,3 +274,12 @@ LOGGING = {
         },
     },
 }
+
+# External BD Desk Training Integration Secrets (fail closed if unset)
+BD_DESK_LAUNCH_SIGNING_KEY = os.getenv("BD_DESK_LAUNCH_SIGNING_KEY", "").strip()
+BD_DESK_WEBHOOK_SECRET = os.getenv("BD_DESK_WEBHOOK_SECRET", "").strip()
+BD_DESK_LAUNCH_TOKEN_TTL_SECONDS = int(os.getenv("BD_DESK_LAUNCH_TOKEN_TTL_SECONDS", "28800"))
+BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = int(os.getenv("BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS", "300"))
+
+# Raw 32-byte Ed25519 public key, base64-encoded. Takes precedence over shared HMAC.
+BD_DESK_WEBHOOK_PUBLIC_KEY = os.getenv("BD_DESK_WEBHOOK_PUBLIC_KEY", "").strip()

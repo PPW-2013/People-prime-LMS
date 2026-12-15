@@ -18,6 +18,7 @@ from django.db import transaction, IntegrityError
 from django.db.models import Q, Max, Count, Avg
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.text import slugify
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 
@@ -26,6 +27,7 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from accounts.models import User
 from core.models import (
@@ -40,6 +42,7 @@ from core.models import (
     LearnerSubmoduleProgress,
     Module,
     ModuleAssessmentAttempt,
+    BDDeskAttempt,
     ModuleFeedback,
     ModuleQuestion,
     ModuleQuestionResponse,
@@ -57,6 +60,16 @@ from core.models import (
     ProjectSubmissionFile,
 )
 from core.assessment_utils import get_minimum_passing_score, is_assessment_passed
+from core.bd_desk_integration import (
+    build_bd_desk_launch_url,
+    get_module_passing_ratio,
+    is_bd_desk_module,
+    next_launch_sequence,
+    sign_launch_token,
+    verify_webhook_signature,
+)
+from core import bd_desk_attempts
+from rest_framework.pagination import PageNumberPagination
 from core.permissions import IsLMSAdmin
 from core.audit_utils import generate_audit_description
 from core.validators import is_os_metadata_file, sanitize_relative_path, validate_learning_material_file
@@ -1628,6 +1641,38 @@ class ModuleViewSet(viewsets.ModelViewSet):
 
         return Response(results, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
+
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
     def download_material(self, request, pk=None, file_id=None):
@@ -2024,6 +2069,38 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
 
         return Response(results, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
+
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
     def download_material(self, request, pk=None, file_id=None):
@@ -2346,6 +2423,38 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
             })
 
         return Response(results, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
@@ -3446,8 +3555,8 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
         best_attempt_total = int(best_attempt.total_possible) if (best_attempt and best_attempt.total_possible) else None
         latest_attempt_total = int(latest_attempt_obj.total_possible) if (latest_attempt_obj and latest_attempt_obj.total_possible) else None
         applicable_total_questions = best_attempt_total or latest_attempt_total or (all_questions_count or 5)
-        min_passing_score = get_minimum_passing_score(applicable_total_questions)
-        has_passed = is_assessment_passed(best_score, applicable_total_questions)
+        min_passing_score = get_minimum_passing_score(applicable_total_questions, passing_ratio=get_module_passing_ratio(module.id))
+        has_passed = is_assessment_passed(best_score, applicable_total_questions, graded_result=best_attempt.external_passed if best_attempt else None)
 
         latest_attempt_completed = bool(latest_attempt_obj and latest_attempt_obj.is_completed)
         latest_score = latest_attempt_obj.score if latest_attempt_obj else None
@@ -3575,7 +3684,7 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
         best_attempt = ModuleAssessmentAttempt.objects.filter(module=module, learner=target_learner).order_by("-score", "-id").first()
         best_score = best_attempt.score if best_attempt else None
         applicable_tot = int(best_attempt.total_possible) if (best_attempt and best_attempt.total_possible) else (int(latest_attempt.total_possible) if (latest_attempt and latest_attempt.total_possible) else (active_questions_count or 5))
-        has_passed = is_assessment_passed(best_score, applicable_tot)
+        has_passed = is_assessment_passed(best_score, applicable_tot, graded_result=best_attempt.external_passed if best_attempt else None)
 
         blocking_reasons = []
 
@@ -3699,8 +3808,8 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
             best_attempt = ModuleAssessmentAttempt.objects.filter(module=module, learner=request.user).order_by("-score").first()
             best_score = best_attempt.score if best_attempt else None
             applicable_tot = int(best_attempt.total_possible) if (best_attempt and best_attempt.total_possible) else (active_questions_count or 5)
-            if is_assessment_passed(best_score, applicable_tot):
-                min_pass = get_minimum_passing_score(applicable_tot)
+            if is_assessment_passed(best_score, applicable_tot, graded_result=best_attempt.external_passed if best_attempt else None):
+                min_pass = get_minimum_passing_score(applicable_tot, passing_ratio=get_module_passing_ratio(module.id))
                 return Response(
                     {"error": f"You have already passed this assessment (score >= {min_pass}/{applicable_tot}). Further retakes are locked."},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -3967,7 +4076,7 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
     attempts = ModuleAssessmentAttempt.objects.filter(
         module_id__in=module_ids,
         learner=learner,
-    ).values("module_id", "score", "total_possible")
+    ).values("module_id", "score", "total_possible", "external_passed")
 
     # Map module_id -> (max_score, total_possible) and set of modules with attempts
     module_best_score_map = {}
@@ -3979,7 +4088,7 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
         tot_poss = att.get("total_possible")
         if sc is not None:
             if mid not in module_best_score_map or sc > module_best_score_map[mid][0]:
-                module_best_score_map[mid] = (sc, tot_poss)
+                module_best_score_map[mid] = (sc, tot_poss, att["external_passed"])
 
     # Find which modules are tested modules (have MCQ / assessment questions)
     mcq_module_ids = set(ModuleQuestion.objects.filter(
@@ -4004,7 +4113,7 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
             best_info = module_best_score_map.get(m.id)
             best_sc = best_info[0] if best_info else None
             tot_p = int(best_info[1]) if (best_info and best_info[1]) else (total_required or 5)
-            is_completed = is_assessment_passed(best_sc, tot_p)
+            is_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id), graded_result=best_info[2] if best_info else None)
         else:
             is_completed = (total_required > 0 and answered_required == total_required)
 
@@ -4750,15 +4859,15 @@ class AdminOversightViewSet(viewsets.ViewSet):
                 learner__in=all_learners,
                 score__isnull=False,
             )
-            .values_list("learner_id", "module_id", "score", "total_possible")
+            .values_list("learner_id", "module_id", "score", "total_possible", "external_passed")
         )
         learner_best_score_map = defaultdict(dict)
         learner_attempted_modules = defaultdict(set)
-        for lid, mid, sc, tot_poss in learner_attempts:
+        for lid, mid, sc, tot_poss, external_passed in learner_attempts:
             learner_attempted_modules[lid].add(mid)
             prev_entry = learner_best_score_map[lid].get(mid)
             if prev_entry is None or sc > prev_entry[0]:
-                learner_best_score_map[lid][mid] = (sc, tot_poss)
+                learner_best_score_map[lid][mid] = (sc, tot_poss, external_passed)
 
         # Helper to compute group curriculum & progress
         def get_group_curriculum_and_progress(grp):
@@ -4855,7 +4964,7 @@ class AdminOversightViewSet(viewsets.ViewSet):
                         best_entry = best_scores.get(m.id)
                         best_sc = best_entry[0] if best_entry else None
                         tot_p = int(best_entry[1]) if (best_entry and best_entry[1]) else (total_req or 5)
-                        is_mod_completed = is_assessment_passed(best_sc, tot_p)
+                        is_mod_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id), graded_result=best_entry[2] if best_entry else None)
                     else:
                         is_mod_completed = (total_req > 0 and answered_req == total_req)
                     if is_mod_completed:
@@ -5995,6 +6104,22 @@ class ReportsViewSet(viewsets.ViewSet):
 
         return User.objects.none(), Module.objects.none(), set()
 
+    @action(detail=False, methods=["get"], url_path="bd-desk-attempts")
+    def bd_desk_attempts(self, request):
+        learners, modules, _ = self._get_accessible_learners_and_curriculum(request.user)
+        attempts = BDDeskAttempt.objects.filter(learner__in=learners, module__in=modules).select_related(
+            "module", "learner"
+        ).order_by("-completed_at", "-pk")
+        pager = PageNumberPagination()
+        pager.page_size = 50
+        page = pager.paginate_queryset(attempts, request)
+        return pager.get_paginated_response([
+            {"attempt_id": a.attempt_id, "assessment_id": a.assessment_id,
+             "learner_name": a.learner.get_full_name() or a.learner.username, "module_name": a.module.name,
+             "score": a.score, "total": a.total, "passed": a.passed, "completed_at": a.completed_at}
+            for a in page
+        ])
+
     def _get_accessible_learners_and_courses(self, user):
         """
         Backward-compatible wrapper returning (learners_qs, accessible_course_ids).
@@ -6052,7 +6177,7 @@ class ReportsViewSet(viewsets.ViewSet):
         attempts = ModuleAssessmentAttempt.objects.filter(
             module_id__in=module_ids,
             learner=learner,
-        ).values("module_id", "score", "total_possible")
+        ).values("module_id", "score", "total_possible", "external_passed")
         module_best_score_map = {}
         attempted_module_ids = set()
         for att in attempts:
@@ -6062,7 +6187,7 @@ class ReportsViewSet(viewsets.ViewSet):
             tot_poss = att.get("total_possible")
             if sc is not None:
                 if mid not in module_best_score_map or sc > module_best_score_map[mid][0]:
-                    module_best_score_map[mid] = (sc, tot_poss)
+                    module_best_score_map[mid] = (sc, tot_poss, att["external_passed"])
 
         completed_modules = 0
         has_started_any = len(answered_q_ids) > 0 or len(attempts) > 0
@@ -6076,7 +6201,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 best_info = module_best_score_map.get(m.id)
                 best_sc = best_info[0] if best_info else None
                 tot_p = int(best_info[1]) if (best_info and best_info[1]) else (total_req or 5)
-                if is_assessment_passed(best_sc, tot_p):
+                if is_assessment_passed(best_sc, tot_p, graded_result=best_info[2] if best_info else None):
                     completed_modules += 1
             else:
                 if total_req > 0 and answered_req == total_req:
@@ -6242,9 +6367,10 @@ class ReportsViewSet(viewsets.ViewSet):
                     m_level_name = m.level.name if m.level else None
 
                     if is_tested:
-                        # Dynamic 50% passing rule: ceil(total_questions * 0.5)
-                        passing_score = get_minimum_passing_score(int(tot_possible))
-                        has_passed = is_assessment_passed(best_score, int(tot_possible))
+                        # Dynamic 50% passing rule for regular modules; 80% (8/10) for BD Desk modules
+                        mod_pass_ratio = get_module_passing_ratio(m.id)
+                        passing_score = get_minimum_passing_score(int(tot_possible), passing_ratio=mod_pass_ratio)
+                        has_passed = is_assessment_passed(best_score, int(tot_possible), passing_ratio=mod_pass_ratio, graded_result=best_att.external_passed if best_att else None)
                         latest_completed = bool(latest_att and latest_att.is_completed)
 
                         pct_score = None
@@ -6739,9 +6865,10 @@ class ReportsViewSet(viewsets.ViewSet):
             lid = att.learner_id
             mid = att.module_id
             tot = float(att.total_possible) if att.total_possible is not None else 5.0
-            passing_score = get_minimum_passing_score(int(tot))
+            mod_pass_ratio = get_module_passing_ratio(mid)
+            passing_score = get_minimum_passing_score(int(tot), passing_ratio=mod_pass_ratio)
             sc = att.score
-            is_pass = is_assessment_passed(sc, int(tot))
+            is_pass = is_assessment_passed(sc, int(tot), passing_ratio=mod_pass_ratio, graded_result=att.external_passed)
             pct = round((sc / tot * 100.0), 1) if (sc is not None and tot > 0) else None
             dt = att.completed_at or att.started_at
 
@@ -7250,9 +7377,9 @@ class ReportsViewSet(viewsets.ViewSet):
                 m_level_name = m.level.name if m.level else None
 
                 if is_tested:
-                    passing_score = get_minimum_passing_score(int(tot_possible))
+                    passing_score = get_minimum_passing_score(int(tot_possible), passing_ratio=get_module_passing_ratio(m.id))
                     # Current Assessment Result is determined by the LATEST attempt
-                    latest_passed = is_assessment_passed(latest_score, int(tot_possible))
+                    latest_passed = is_assessment_passed(latest_score, int(tot_possible), graded_result=latest_att.external_passed if latest_att else None)
                     latest_completed = bool(latest_att and latest_att.is_completed)
 
                     pct_score = None
@@ -8614,6 +8741,26 @@ class ProjectSubmissionViewSet(viewsets.ModelViewSet):
             raise Http404("Unable to read submission file.")
 
 
+class BDDeskAssessmentResultView(APIView):
+    """Authenticate the exact body, then validate the signed learner launch and attempt."""
+    authentication_classes = []
+    permission_classes = []
+    progress = False
+
+    def post(self, request):
+        raw = request.body
+        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            verify_webhook_signature(raw, request.headers.get("X-BD-Desk-Timestamp"),
+                                     request.headers.get("X-BD-Desk-Signature"))
+        except RuntimeError:
+            return bd_desk_attempts.reply(data, {}, 503, "Training webhook signing is unavailable.")
+        except PermissionError as exc:
+            return bd_desk_attempts.reply(data, {}, 403, str(exc))
+        except ValueError as exc:
+            return bd_desk_attempts.reply(data, {}, 400, str(exc))
+        return bd_desk_attempts.handle(data, _scope_module_qs, self.progress)
 
 
-
+class BDDeskProgressView(BDDeskAssessmentResultView):
+    progress = True

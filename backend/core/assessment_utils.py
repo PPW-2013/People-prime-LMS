@@ -6,25 +6,12 @@ Enforces dynamic assessment passing thresholds and completion gate policies.
 import math
 
 
-def get_minimum_passing_score(total_questions: int) -> int:
+def get_minimum_passing_score(total_questions: int, passing_ratio: float = 0.5) -> int:
     """
     Calculates the minimum number of correct answers required to pass an assessment.
-    Rule:
+    Default rule (regular LMS modules):
         minimum_correct_answers = math.ceil(total_questions * 0.5)
-
-    Examples:
-        - 1 question  -> 1 correct required
-        - 2 questions -> 1 correct required
-        - 3 questions -> 2 correct required
-        - 4 questions -> 2 correct required
-        - 5 questions -> 3 correct required
-        - 6 questions -> 3 correct required
-        - 7 questions -> 4 correct required
-        - 8 questions -> 4 correct required
-        - 9 questions -> 5 correct required
-        - 10 questions -> 5 correct required
-        - 20 questions -> 10 correct required
-
+    BD Desk modules pass passing_ratio=0.8 (8/10 = PASS, 0-7/10 = FAIL).
     Returns 0 if total_questions <= 0.
     """
     try:
@@ -35,10 +22,10 @@ def get_minimum_passing_score(total_questions: int) -> int:
     if tot <= 0:
         return 0
 
-    return math.ceil(tot * 0.5)
+    return math.ceil(tot * float(passing_ratio))
 
 
-def is_assessment_passed(score, total_questions: int) -> bool:
+def is_assessment_passed(score, total_questions: int, passing_ratio: float = 0.5, *, graded_result=None) -> bool:
     """
     Determines whether an attempt score meets or exceeds the required passing threshold.
     Returns False if score is None or total_questions <= 0.
@@ -46,7 +33,9 @@ def is_assessment_passed(score, total_questions: int) -> bool:
     if score is None:
         return False
 
-    min_score = get_minimum_passing_score(total_questions)
+    if graded_result is not None:
+        return graded_result
+    min_score = get_minimum_passing_score(total_questions, passing_ratio=passing_ratio)
     if min_score <= 0:
         return False
 

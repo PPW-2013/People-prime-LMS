@@ -385,6 +385,7 @@ export default function LearnerModuleViewerPage() {
           <ExternalTrainingViewer
             url={activeFile.external_url}
             title={activeFile.filename || "BD Desk Training"}
+            moduleId={moduleIdParam ? parseInt(moduleIdParam, 10) : null}
           />
         ) : activeFile && rawFileUrl ? (
           ["PNG", "JPG", "JPEG", "WEBP", "GIF"].includes((activeFile.file_type || "").toUpperCase()) ? (

@@ -9,6 +9,7 @@ Covers:
 - Safe deletion cascading mappings without affecting unrelated uploaded files
 """
 import tempfile
+from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -32,6 +33,15 @@ from core.models import (
 User = get_user_model()
 TEMP_MEDIA_ROOT = tempfile.mkdtemp(prefix="lms_ext_web_training_test_")
 BD_DESK_URL = TrainingFile.ALLOWED_EXTERNAL_URLS[0]
+
+
+def envelope(token, attempt="attempt-1", assessment="lesson-01", score=4, mandatory=None):
+    payload = {"assessment_id": assessment, "correct_answers": score, "total_questions": 10 if assessment == "final" else 5}
+    if mandatory is not None:
+        payload["mandatory_questions_passed"] = mandatory
+    return {"schema_version": 2, "requisition_id": "bd-training", "attempt_id": attempt,
+            "event_id": attempt, "trace_id": "trace-" + attempt, "from_agent": "bd-training", "to_agent": "lms",
+            "timestamp": timezone.now().isoformat(), "launch_token": token, "payload": payload}
 
 
 @override_settings(MEDIA_ROOT=TEMP_MEDIA_ROOT)
@@ -279,3 +289,308 @@ class ExternalWebTrainingTests(APITestCase):
         self.assertEqual(Module.objects.filter(name="BD Desk Training").count(), 1)
         self.assertEqual(TrainingFileMapping.objects.filter(module=bd_module).count(), 1)
         self.assertEqual(TrainingAssignment.objects.count(), count_before)
+
+
+@override_settings(
+    MEDIA_ROOT=TEMP_MEDIA_ROOT,
+    BD_DESK_LAUNCH_SIGNING_KEY="test-lms-only-launch-signing-key-32bytes!",
+    BD_DESK_WEBHOOK_SECRET="test-shared-webhook-hmac-secret-32bytes!",
+    BD_DESK_LAUNCH_TOKEN_TTL_SECONDS=28800,
+    BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS=300,
+)
+class BDDeskPhase2IntegrationTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="admin_bd2",
+            email="admin_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.ADMIN,
+        )
+        self.trainer = User.objects.create_user(
+            username="trainer_bd2",
+            email="trainer_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.TRAINER,
+        )
+        self.learner = User.objects.create_user(
+            username="learner_bd2",
+            email="learner_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.unassigned_learner = User.objects.create_user(
+            username="learner_bd2_unassigned",
+            email="learner_bd2_unassigned@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.group = LearnerGroup.objects.create(name="BD2 Cohort", code="BD2_COHORT")
+        GroupMembership.objects.create(group=self.group, learner=self.learner, is_active=True)
+        TrainerGroupAssignment.objects.create(group=self.group, trainer=self.trainer, is_active=True)
+
+        self.level = CourseLevel.objects.create(course=None, name="BD2 Level", order=91)
+        self.bd_module = Module.objects.create(
+            course=None, level=self.level, name="BD Desk Module 2", order=1, status=PublicationStatus.PUBLISHED
+        )
+        self.regular_module = Module.objects.create(
+            course=None, level=self.level, name="Regular LMS Module", order=2, status=PublicationStatus.PUBLISHED
+        )
+        self.ext_tf = TrainingFile.objects.create(
+            file=None,
+            external_url=BD_DESK_URL,
+            filename="BD Desk Training",
+            file_type="EXTERNAL_URL",
+            file_size=0,
+            checksum="",
+            uploaded_by=self.admin,
+        )
+        TrainingFileMapping.objects.create(training_file=self.ext_tf, module=self.bd_module)
+        TrainingAssignment.objects.create(
+            module=self.bd_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+        TrainingAssignment.objects.create(
+            module=self.regular_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+
+    def _post_webhook(self, payload_dict, secret="test-shared-webhook-hmac-secret-32bytes!", ts=None, path="assessment-results"):
+        import hashlib
+        import hmac
+        import json
+        import time
+
+        raw = json.dumps(payload_dict).encode("utf-8")
+        ts_val = int(time.time()) if ts is None else int(ts)
+        sig = hmac.new(secret.encode("utf-8"), f"{ts_val}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+        return self.client.post(
+            f"/api/integrations/bd-desk/{path}/",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_BD_DESK_TIMESTAMP=str(ts_val),
+            HTTP_X_BD_DESK_SIGNATURE=sig,
+        )
+
+    def _extract_token(self, launch_url):
+        from urllib.parse import parse_qs, urlparse
+
+        return parse_qs(urlparse(launch_url).query)["launch_token"][0]
+
+    def test_monotonic_launch_sequence_and_authorization(self):
+        # Unassigned learner -> 404
+        self.client.force_authenticate(user=self.unassigned_learner)
+        res_unassigned = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+        self.assertEqual(res_unassigned.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Regular non-BD-Desk module -> 400
+        self.client.force_authenticate(user=self.learner)
+        res_reg = self.client.post(f"/api/modules/{self.regular_module.id}/bd-desk-launch/")
+        self.assertEqual(res_reg.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Assigned learner receives monotonically increasing launch_seq: 1, 2, 3
+        seqs = []
+        for _ in range(3):
+            r = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
+            self.assertTrue(r.data["launch_url"].startswith(BD_DESK_URL))
+            seqs.append(r.data["launch_seq"])
+        self.assertEqual(seqs, [1, 2, 3])
+
+    def launch(self):
+        from core.bd_desk_integration import next_launch_sequence, sign_launch_token
+        seq = next_launch_sequence(self.learner, self.bd_module)
+        return sign_launch_token(self.learner.pk, self.bd_module.pk, seq)[0]
+
+    def test_gating_retake_replay_and_scoped_reports(self):
+        from core.models import ModuleAssessmentAttempt
+        token = self.launch()
+        fail = envelope(token, "a", score=3)
+        second = envelope(token, "c", "lesson-02", score=4)
+        self.assertFalse(self._post_webhook(fail).data["payload"]["passed"])
+        locked = self._post_webhook(second)
+        self.assertEqual((locked.status_code, locked.data["status"], locked.data["attempt_id"]), (409, "NACK", "c"))
+        self.assertEqual(locked.data["schema_version"], 2)
+        retry = envelope(token, "b", score=4)
+        self.assertEqual(self._post_webhook(retry).data["payload"]["passed_assessments"], ["lesson-01"])
+        self.assertEqual(self._post_webhook(second).status_code, 201)
+        replay = self._post_webhook(retry)
+        self.assertEqual((replay.status_code, replay.data["payload"]["duplicate"]), (200, True))
+        self.assertEqual(self._post_webhook(envelope(token, "b", score=5)).status_code, 409)
+        progress = self._post_webhook({**retry, "payload": {}}, path="progress")
+        self.assertEqual(progress.data["payload"]["passed_assessments"], ["lesson-01", "lesson-02"])
+        self.assertFalse(ModuleAssessmentAttempt.objects.filter(module=self.bd_module).exists())
+        token2 = self.launch()
+        self.assertEqual(self._post_webhook(envelope(token, "old")).status_code, 409)
+        self.assertEqual(self._post_webhook({**retry, "launch_token": token2}).status_code, 200)
+        for user in (self.admin, self.trainer, self.learner):
+            self.client.force_authenticate(user=user)
+            report = self.client.get("/api/reports/bd-desk-attempts/")
+            self.assertEqual(report.status_code, 200)
+            scores = [(row["assessment_id"], row["score"], row["passed"]) for row in report.data["results"]]
+            self.assertEqual(scores, [("lesson-02", 4, True), ("lesson-01", 4, True), ("lesson-01", 3, False)])
+        self.client.force_authenticate(user=self.unassigned_learner)
+        self.assertEqual(self.client.get("/api/reports/bd-desk-attempts/").data["count"], 0)
+        TrainerGroupAssignment.objects.update(is_active=False)
+        self.client.force_authenticate(user=self.trainer)
+        self.assertEqual(self.client.get("/api/reports/bd-desk-attempts/").data["count"], 0)
+
+    def test_final_requires_all_lessons_and_mandatory_questions(self):
+        from core.models import ModuleAssessmentAttempt
+        from core.bd_desk_attempts import LESSONS
+        token = self.launch()
+        final = envelope(token, "final-a", "final", 9, False)
+        self.assertEqual(self._post_webhook(final).status_code, 409)
+        for key in LESSONS:
+            self.assertEqual(self._post_webhook(envelope(token, key, key)).status_code, 201)
+        failed = self._post_webhook(final)
+        self.assertFalse(failed.data["payload"]["passed"])
+        self.assertFalse(ModuleAssessmentAttempt.objects.get().external_passed)
+        for actor in (self.learner, self.admin, self.trainer):
+            self.client.force_authenticate(user=actor)
+            report = self.client.get(f"/api/reports/learner-detail/?learner_id={self.learner.pk}")
+            self.assertEqual(report.status_code, 200)
+            scores = [row for entry in report.data["enrollments"] for row in entry["assessment_results"]
+                      if row["module_id"] == self.bd_module.pk]
+            self.assertEqual([(r["result"], r["score"]) for r in scores], [("FAIL", 9.0)])
+        self.client.logout()
+        passed = self._post_webhook(envelope(token, "final-b", "final", 8, True))
+        self.assertTrue(passed.data["payload"]["passed"])
+        self.assertTrue(ModuleAssessmentAttempt.objects.get().external_passed)
+        self.assertEqual(len(passed.data["payload"]["passed_assessments"]), 13)
+
+    def test_webhook_authentication_assignment_and_local_grading(self):
+        import time
+        from core.assessment_utils import is_assessment_passed
+        from core.bd_desk_integration import sign_launch_token
+        token = self.launch()
+        body = envelope(token)
+        self.assertEqual(self._post_webhook(body, secret="invalid").status_code, 403)
+        self.assertEqual(self._post_webhook(body, ts=int(time.time())-600).status_code, 400)
+        self.assertEqual(self._post_webhook(envelope(token + "tamper")).status_code, 400)
+        other, _ = sign_launch_token(self.unassigned_learner.id, self.bd_module.id, 1)
+        self.assertEqual(self._post_webhook(envelope(other)).status_code, 403)
+        self.assertEqual(self._post_webhook({**body, "payload": {**body["payload"], "total_questions": 10}}).status_code, 400)
+        self.assertTrue(is_assessment_passed(5, 10))
+        self.assertFalse(is_assessment_passed(9, 10, graded_result=False))
+
+    def test_ed25519_signed_worker_rejects_hmac_downgrade(self):
+        import base64
+        import json
+        import time
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        signing_key = Ed25519PrivateKey.generate()
+        public = base64.b64encode(signing_key.public_key().public_bytes_raw()).decode()
+        body = {**envelope(self.launch()), "schema_version": "2"}
+        with override_settings(BD_DESK_WEBHOOK_PUBLIC_KEY=public):
+            self.assertEqual(self._post_webhook(body).status_code, 403)
+            for path in ("progress", "assessment-results"):
+                raw = json.dumps(body if path == "assessment-results" else {**body, "payload": {}}).encode()
+                ts = str(int(time.time()))
+                signature = base64.b64encode(signing_key.sign(ts.encode() + b"." + raw)).decode()
+                result = self.client.post(f"/api/integrations/bd-desk/{path}/", data=raw, content_type="application/json",
+                    HTTP_X_BD_DESK_TIMESTAMP=ts, HTTP_X_BD_DESK_SIGNATURE="ed25519=" + signature)
+                self.assertIn(result.status_code, (200, 201))
+                self.assertEqual(result.data["schema_version"], "2")
+
+
+from django.test import TransactionTestCase
+
+
+@override_settings(
+    MEDIA_ROOT=TEMP_MEDIA_ROOT,
+    BD_DESK_LAUNCH_SIGNING_KEY="test-lms-only-launch-signing-key-32bytes!",
+    BD_DESK_WEBHOOK_SECRET="test-shared-webhook-hmac-secret-32bytes!",
+    BD_DESK_LAUNCH_TOKEN_TTL_SECONDS=28800,
+    BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS=300,
+)
+class BDDeskConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="admin_bdc",
+            email="admin_bdc@people-prime.com",
+            password="Password123!",
+            role=User.Role.ADMIN,
+        )
+        self.learner = User.objects.create_user(
+            username="learner_bdc",
+            email="learner_bdc@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.group = LearnerGroup.objects.create(name="BDC Cohort", code="BDC_COHORT")
+        GroupMembership.objects.create(group=self.group, learner=self.learner, is_active=True)
+        self.level = CourseLevel.objects.create(course=None, name="BDC Level", order=92)
+        self.bd_module = Module.objects.create(
+            course=None, level=self.level, name="BD Desk Concurrent Mod", order=1, status=PublicationStatus.PUBLISHED
+        )
+        self.ext_tf = TrainingFile.objects.create(
+            file=None,
+            external_url=BD_DESK_URL,
+            filename="BD Desk Training",
+            file_type="EXTERNAL_URL",
+            file_size=0,
+            checksum="",
+            uploaded_by=self.admin,
+        )
+        TrainingFileMapping.objects.create(training_file=self.ext_tf, module=self.bd_module)
+        TrainingAssignment.objects.create(
+            module=self.bd_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+
+    def test_concurrent_launches_receive_distinct_increasing_sequences(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+        from core.bd_desk_integration import next_launch_sequence
+
+        def worker(_):
+            try:
+                return next_launch_sequence(self.learner, self.bd_module)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            seqs = list(pool.map(worker, range(6)))
+
+        self.assertEqual(sorted(seqs), [1, 2, 3, 4, 5, 6])
+
+    def test_concurrent_first_webhook_submissions_create_single_attempt_row(self):
+        import hashlib
+        import hmac
+        import json
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+        from rest_framework.test import APIClient
+        from core.bd_desk_integration import next_launch_sequence, sign_launch_token
+        from core.models import BDDeskAttempt
+
+        seq = next_launch_sequence(self.learner, self.bd_module)
+        token, _ = sign_launch_token(self.learner.id, self.bd_module.id, seq)
+
+        def submit(args):
+            event_id, tok, score = args
+            try:
+                c = APIClient()
+                raw = json.dumps(
+                    envelope(tok, event_id, score=score)
+                ).encode("utf-8")
+                ts_val = int(time.time())
+                sig = hmac.new(
+                    b"test-shared-webhook-hmac-secret-32bytes!",
+                    f"{ts_val}.".encode("utf-8") + raw,
+                    hashlib.sha256,
+                ).hexdigest()
+                r = c.post(
+                    "/api/integrations/bd-desk/assessment-results/",
+                    data=raw,
+                    content_type="application/json",
+                    HTTP_X_BD_DESK_TIMESTAMP=str(ts_val),
+                    HTTP_X_BD_DESK_SIGNATURE=sig,
+                )
+                return r.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(submit, [("race", token, 4)] * 2))
+
+        self.assertEqual(sorted(statuses), [200, 201])
+        self.assertEqual(BDDeskAttempt.objects.filter(module=self.bd_module, learner=self.learner).count(), 1)

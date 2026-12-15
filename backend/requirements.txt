@@ -20,3 +20,4 @@ gunicorn>=21.2.0
 
 google-genai>=3.6.1,<4.0
 openai>=1.0.0,<4.0
+cryptography>=42.0.0
