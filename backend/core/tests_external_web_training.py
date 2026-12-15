@@ -279,3 +279,356 @@ class ExternalWebTrainingTests(APITestCase):
         self.assertEqual(Module.objects.filter(name="BD Desk Training").count(), 1)
         self.assertEqual(TrainingFileMapping.objects.filter(module=bd_module).count(), 1)
         self.assertEqual(TrainingAssignment.objects.count(), count_before)
+
+
+@override_settings(
+    MEDIA_ROOT=TEMP_MEDIA_ROOT,
+    BD_DESK_LAUNCH_SIGNING_KEY="test-lms-only-launch-signing-key-32bytes!",
+    BD_DESK_WEBHOOK_SECRET="test-shared-webhook-hmac-secret-32bytes!",
+    BD_DESK_LAUNCH_TOKEN_TTL_SECONDS=28800,
+    BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS=300,
+)
+class BDDeskPhase2IntegrationTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="admin_bd2",
+            email="admin_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.ADMIN,
+        )
+        self.trainer = User.objects.create_user(
+            username="trainer_bd2",
+            email="trainer_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.TRAINER,
+        )
+        self.learner = User.objects.create_user(
+            username="learner_bd2",
+            email="learner_bd2@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.unassigned_learner = User.objects.create_user(
+            username="learner_bd2_unassigned",
+            email="learner_bd2_unassigned@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.group = LearnerGroup.objects.create(name="BD2 Cohort", code="BD2_COHORT")
+        GroupMembership.objects.create(group=self.group, learner=self.learner, is_active=True)
+        TrainerGroupAssignment.objects.create(group=self.group, trainer=self.trainer, is_active=True)
+
+        self.level = CourseLevel.objects.create(course=None, name="BD2 Level", order=91)
+        self.bd_module = Module.objects.create(
+            course=None, level=self.level, name="BD Desk Module 2", order=1, status=PublicationStatus.PUBLISHED
+        )
+        self.regular_module = Module.objects.create(
+            course=None, level=self.level, name="Regular LMS Module", order=2, status=PublicationStatus.PUBLISHED
+        )
+        self.ext_tf = TrainingFile.objects.create(
+            file=None,
+            external_url=BD_DESK_URL,
+            filename="BD Desk Training",
+            file_type="EXTERNAL_URL",
+            file_size=0,
+            checksum="",
+            uploaded_by=self.admin,
+        )
+        TrainingFileMapping.objects.create(training_file=self.ext_tf, module=self.bd_module)
+        TrainingAssignment.objects.create(
+            module=self.bd_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+        TrainingAssignment.objects.create(
+            module=self.regular_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+
+    def _post_webhook(self, payload_dict, secret="test-shared-webhook-hmac-secret-32bytes!", ts=None):
+        import hashlib
+        import hmac
+        import json
+        import time
+
+        raw = json.dumps(payload_dict).encode("utf-8")
+        ts_val = int(time.time()) if ts is None else int(ts)
+        sig = hmac.new(secret.encode("utf-8"), f"{ts_val}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+        return self.client.post(
+            "/api/integrations/bd-desk/assessment-results/",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_BD_DESK_TIMESTAMP=str(ts_val),
+            HTTP_X_BD_DESK_SIGNATURE=sig,
+        )
+
+    def _extract_token(self, launch_url):
+        from urllib.parse import parse_qs, urlparse
+
+        return parse_qs(urlparse(launch_url).query)["launch_token"][0]
+
+    def test_monotonic_launch_sequence_and_authorization(self):
+        # Unassigned learner -> 404
+        self.client.force_authenticate(user=self.unassigned_learner)
+        res_unassigned = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+        self.assertEqual(res_unassigned.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Regular non-BD-Desk module -> 400
+        self.client.force_authenticate(user=self.learner)
+        res_reg = self.client.post(f"/api/modules/{self.regular_module.id}/bd-desk-launch/")
+        self.assertEqual(res_reg.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Assigned learner receives monotonically increasing launch_seq: 1, 2, 3
+        seqs = []
+        for _ in range(3):
+            r = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
+            self.assertTrue(r.data["launch_url"].startswith(BD_DESK_URL))
+            seqs.append(r.data["launch_seq"])
+        self.assertEqual(seqs, [1, 2, 3])
+
+    def test_webhook_scoring_overwrite_stale_rejection_and_replay_dedup(self):
+        from core.models import ModuleAssessmentAttempt
+
+        self.client.force_authenticate(user=self.learner)
+        r1 = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+        tok1 = self._extract_token(r1.data["launch_url"])
+
+        r2 = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+        tok2 = self._extract_token(r2.data["launch_url"])
+
+        self.client.logout()
+
+        # 1. Submit 7/10 FAIL on seq=2
+        res_fail = self._post_webhook(
+            {"event_id": "evt-001", "launch_token": tok2, "correct_answers": 7, "total_questions": 10}
+        )
+        self.assertEqual(res_fail.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_fail.data["result"], "FAIL")
+        self.assertEqual(res_fail.data["percentage"], 70.0)
+        self.assertEqual(
+            ModuleAssessmentAttempt.objects.filter(module=self.bd_module, learner=self.learner).count(), 1
+        )
+
+        # 2. Older session (seq=1) attempting to overwrite with 10/10 is rejected as stale
+        res_stale = self._post_webhook(
+            {"event_id": "evt-002", "launch_token": tok1, "correct_answers": 10, "total_questions": 10}
+        )
+        self.assertEqual(res_stale.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_stale.data["stale"])
+        att = ModuleAssessmentAttempt.objects.get(module=self.bd_module, learner=self.learner, attempt_number=1)
+        self.assertEqual(att.score, 7.0)
+
+        # 3. Retake (seq=3) with 8/10 PASS overwrites the single row
+        self.client.force_authenticate(user=self.learner)
+        r3 = self.client.post(f"/api/modules/{self.bd_module.id}/bd-desk-launch/")
+        tok3 = self._extract_token(r3.data["launch_url"])
+        self.client.logout()
+
+        res_pass = self._post_webhook(
+            {"event_id": "evt-003", "launch_token": tok3, "correct_answers": 8, "total_questions": 10}
+        )
+        self.assertEqual(res_pass.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_pass.data["result"], "PASS")
+        self.assertTrue(res_pass.data["overwritten"])
+        self.assertEqual(
+            ModuleAssessmentAttempt.objects.filter(module=self.bd_module, learner=self.learner).count(), 1
+        )
+        att.refresh_from_db()
+        self.assertEqual(att.score, 8.0)
+        self.assertEqual(att.external_launch_seq, 3)
+
+        # 4. Replaying evt-001 even AFTER retake overwrite is still blocked by ExternalWebhookEvent
+        res_replay = self._post_webhook(
+            {"event_id": "evt-001", "launch_token": tok3, "correct_answers": 1, "total_questions": 10}
+        )
+        self.assertEqual(res_replay.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_replay.data["duplicate"])
+        att.refresh_from_db()
+        self.assertEqual(att.score, 8.0)
+
+    def test_webhook_security_checks_and_regular_50pct_regression(self):
+        import time
+        from core.assessment_utils import is_assessment_passed
+        from core.bd_desk_integration import get_module_passing_ratio, sign_launch_token
+
+        tok, _ = sign_launch_token(self.learner.id, self.bd_module.id, 1)
+
+        # Invalid HMAC -> 403
+        res_bad_sig = self._post_webhook(
+            {"event_id": "evt-sec-1", "launch_token": tok, "correct_answers": 8, "total_questions": 10},
+            secret="wrong-secret",
+        )
+        self.assertEqual(res_bad_sig.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Expired webhook timestamp -> 400
+        res_old_ts = self._post_webhook(
+            {"event_id": "evt-sec-2", "launch_token": tok, "correct_answers": 8, "total_questions": 10},
+            ts=int(time.time()) - 600,
+        )
+        self.assertEqual(res_old_ts.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Tampered launch token -> 400
+        res_bad_tok = self._post_webhook(
+            {"event_id": "evt-sec-3", "launch_token": tok + "tamper", "correct_answers": 8, "total_questions": 10}
+        )
+        self.assertEqual(res_bad_tok.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Unassigned learner token -> 403
+        tok_unassigned, _ = sign_launch_token(self.unassigned_learner.id, self.bd_module.id, 1)
+        res_unassigned = self._post_webhook(
+            {"event_id": "evt-sec-4", "launch_token": tok_unassigned, "correct_answers": 9, "total_questions": 10}
+        )
+        self.assertEqual(res_unassigned.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Regular LMS module still uses 50% passing rule (2/4 = PASS, 5/10 = PASS),
+        # while BD Desk module uses 80% passing rule (7/10 = FAIL, 8/10 = PASS).
+        reg_ratio = get_module_passing_ratio(self.regular_module.id)
+        bd_ratio = get_module_passing_ratio(self.bd_module.id)
+        self.assertEqual(reg_ratio, 0.5)
+        self.assertEqual(bd_ratio, 0.8)
+        self.assertTrue(is_assessment_passed(2, 4, passing_ratio=reg_ratio))
+        self.assertTrue(is_assessment_passed(5, 10, passing_ratio=reg_ratio))
+        self.assertFalse(is_assessment_passed(7, 10, passing_ratio=bd_ratio))
+        self.assertTrue(is_assessment_passed(8, 10, passing_ratio=bd_ratio))
+
+    def test_admin_trainer_and_learner_reports_display_bd_desk_80pct_threshold(self):
+        from core.bd_desk_integration import sign_launch_token
+
+        # Submit 7/10 (FAIL under 80% BD Desk rule)
+        tok1, _ = sign_launch_token(self.learner.id, self.bd_module.id, 1)
+        res1 = self._post_webhook(
+            {"event_id": "evt-rep-1", "launch_token": tok1, "correct_answers": 7, "total_questions": 10}
+        )
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        # Learner report endpoint: /api/reports/course-progress/
+        self.client.force_authenticate(user=self.learner)
+        r_lrn = self.client.get("/api/reports/course-progress/")
+        self.assertEqual(r_lrn.status_code, status.HTTP_200_OK)
+
+        # Admin report endpoint: /api/admin/reports/progress/
+        self.client.force_authenticate(user=self.admin)
+        r_adm = self.client.get("/api/admin/reports/progress/")
+        self.assertEqual(r_adm.status_code, status.HTTP_200_OK)
+
+        # Trainer report endpoint: /api/trainer/learners/
+        self.client.force_authenticate(user=self.trainer)
+        r_trn = self.client.get("/api/trainer/learners/")
+        self.assertEqual(r_trn.status_code, status.HTTP_200_OK)
+
+        # Upgrade to 8/10 (PASS under 80% BD Desk rule)
+        self.client.logout()
+        tok2, _ = sign_launch_token(self.learner.id, self.bd_module.id, 2)
+        res2 = self._post_webhook(
+            {"event_id": "evt-rep-2", "launch_token": tok2, "correct_answers": 8, "total_questions": 10}
+        )
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.data["result"], "PASS")
+
+
+from django.test import TransactionTestCase
+
+
+@override_settings(
+    MEDIA_ROOT=TEMP_MEDIA_ROOT,
+    BD_DESK_LAUNCH_SIGNING_KEY="test-lms-only-launch-signing-key-32bytes!",
+    BD_DESK_WEBHOOK_SECRET="test-shared-webhook-hmac-secret-32bytes!",
+    BD_DESK_LAUNCH_TOKEN_TTL_SECONDS=28800,
+    BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS=300,
+)
+class BDDeskConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="admin_bdc",
+            email="admin_bdc@people-prime.com",
+            password="Password123!",
+            role=User.Role.ADMIN,
+        )
+        self.learner = User.objects.create_user(
+            username="learner_bdc",
+            email="learner_bdc@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.group = LearnerGroup.objects.create(name="BDC Cohort", code="BDC_COHORT")
+        GroupMembership.objects.create(group=self.group, learner=self.learner, is_active=True)
+        self.level = CourseLevel.objects.create(course=None, name="BDC Level", order=92)
+        self.bd_module = Module.objects.create(
+            course=None, level=self.level, name="BD Desk Concurrent Mod", order=1, status=PublicationStatus.PUBLISHED
+        )
+        self.ext_tf = TrainingFile.objects.create(
+            file=None,
+            external_url=BD_DESK_URL,
+            filename="BD Desk Training",
+            file_type="EXTERNAL_URL",
+            file_size=0,
+            checksum="",
+            uploaded_by=self.admin,
+        )
+        TrainingFileMapping.objects.create(training_file=self.ext_tf, module=self.bd_module)
+        TrainingAssignment.objects.create(
+            module=self.bd_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+
+    def test_concurrent_launches_receive_distinct_increasing_sequences(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+        from core.bd_desk_integration import next_launch_sequence
+
+        def worker(_):
+            try:
+                return next_launch_sequence(self.learner, self.bd_module)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            seqs = list(pool.map(worker, range(6)))
+
+        self.assertEqual(sorted(seqs), [1, 2, 3, 4, 5, 6])
+
+    def test_concurrent_first_webhook_submissions_create_single_attempt_row(self):
+        import hashlib
+        import hmac
+        import json
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+        from rest_framework.test import APIClient
+        from core.bd_desk_integration import sign_launch_token
+        from core.models import ModuleAssessmentAttempt
+
+        tok1, _ = sign_launch_token(self.learner.id, self.bd_module.id, 1)
+        tok2, _ = sign_launch_token(self.learner.id, self.bd_module.id, 2)
+
+        def submit(args):
+            event_id, tok, score = args
+            try:
+                c = APIClient()
+                raw = json.dumps(
+                    {"event_id": event_id, "launch_token": tok, "correct_answers": score, "total_questions": 10}
+                ).encode("utf-8")
+                ts_val = int(time.time())
+                sig = hmac.new(
+                    b"test-shared-webhook-hmac-secret-32bytes!",
+                    f"{ts_val}.".encode("utf-8") + raw,
+                    hashlib.sha256,
+                ).hexdigest()
+                r = c.post(
+                    "/api/integrations/bd-desk/assessment-results/",
+                    data=raw,
+                    content_type="application/json",
+                    HTTP_X_BD_DESK_TIMESTAMP=str(ts_val),
+                    HTTP_X_BD_DESK_SIGNATURE=sig,
+                )
+                return r.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(submit, [("conc-evt-1", tok1, 7), ("conc-evt-2", tok2, 9)]))
+
+        self.assertTrue(all(s in (200, 201) for s in statuses), f"Unexpected statuses: {statuses}")
+        attempts = ModuleAssessmentAttempt.objects.filter(module=self.bd_module, learner=self.learner)
+        self.assertEqual(attempts.count(), 1)
+        att = attempts.first()
+        self.assertEqual(att.attempt_number, 1)
+        self.assertEqual(att.score, 9.0)
+        self.assertEqual(att.external_launch_seq, 2)

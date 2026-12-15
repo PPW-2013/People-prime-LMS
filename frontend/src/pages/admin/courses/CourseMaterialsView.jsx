@@ -2,6 +2,7 @@ import { useState, useMemo } from "react";
 import { getTrainingFileDownloadUrl, apiClient } from "../../../services/api";
 import ActionMenu from "../../../components/common/ActionMenu";
 import SecurePdfViewer from "../../../components/common/SecurePdfViewer";
+import { APPROVED_BD_DESK_URL } from "../../../components/common/ExternalTrainingViewer";
 
 const CATEGORY_COLORS = {
   PRIMARY_INSTRUCTIONAL: "badge-primary",
@@ -67,6 +68,14 @@ export default function CourseMaterialsView({
 
   const handlePreview = (mapping) => {
     const fileType = (mapping.file_type || mapping.training_file_detail?.file_type || "").toUpperCase();
+    const isExternal = Boolean(mapping.is_external_url) || fileType === "EXTERNAL_URL";
+    if (isExternal) {
+      const extUrl = (mapping.external_url || mapping.training_file_detail?.external_url || "").trim();
+      if (extUrl === APPROVED_BD_DESK_URL) {
+        window.open(extUrl, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
     const fileId = mapping.training_file_id || mapping.file_id || mapping.training_file;
     const fileName = mapping.filename || mapping.training_file_detail?.filename || `File #${fileId}`;
     const downloadUrl = getTrainingFileDownloadUrl(fileId);
@@ -455,7 +464,7 @@ export default function CourseMaterialsView({
                     }
                     style={{ padding: "4px 10px", fontSize: "12px" }}
                   >
-                    Open in New Tab
+                    Open
                   </button>
                 )}
                 <button

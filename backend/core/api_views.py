@@ -18,6 +18,7 @@ from django.db import transaction, IntegrityError
 from django.db.models import Q, Max, Count, Avg
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.text import slugify
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 
@@ -26,6 +27,7 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from accounts.models import User
 from core.models import (
@@ -40,6 +42,7 @@ from core.models import (
     LearnerSubmoduleProgress,
     Module,
     ModuleAssessmentAttempt,
+    ExternalWebhookEvent,
     ModuleFeedback,
     ModuleQuestion,
     ModuleQuestionResponse,
@@ -57,6 +60,18 @@ from core.models import (
     ProjectSubmissionFile,
 )
 from core.assessment_utils import get_minimum_passing_score, is_assessment_passed
+from core.bd_desk_integration import (
+    BD_DESK_MIN_PASS_SCORE,
+    BD_DESK_PASSING_RATIO,
+    BD_DESK_TOTAL_QUESTIONS,
+    build_bd_desk_launch_url,
+    get_module_passing_ratio,
+    is_bd_desk_module,
+    next_launch_sequence,
+    sign_launch_token,
+    verify_launch_token,
+    verify_webhook_signature,
+)
 from core.permissions import IsLMSAdmin
 from core.audit_utils import generate_audit_description
 from core.validators import is_os_metadata_file, sanitize_relative_path, validate_learning_material_file
@@ -1616,6 +1631,38 @@ class ModuleViewSet(viewsets.ModelViewSet):
 
         return Response(results, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
+
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
     def download_material(self, request, pk=None, file_id=None):
@@ -2012,6 +2059,38 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
 
         return Response(results, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
+
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
     def download_material(self, request, pk=None, file_id=None):
@@ -2334,6 +2413,38 @@ class SubmoduleViewSet(viewsets.ModelViewSet):
             })
 
         return Response(results, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="bd-desk-launch")
+    def bd_desk_launch(self, request, pk=None):
+        """
+        Issue a short-lived signed BD Desk launch URL for an authenticated user
+        who has scoped access to this BD Desk module.
+        Generates a monotonically increasing per-(learner, module) launch sequence.
+        """
+        module = self.get_object()
+        if not is_bd_desk_module(module.id):
+            return Response(
+                {"error": "This module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            launch_seq = next_launch_sequence(request.user, module)
+            token, ttl = sign_launch_token(request.user.id, module.id, launch_seq)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured on the server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "launch_url": build_bd_desk_launch_url(token),
+                "launch_seq": launch_seq,
+                "expires_in_seconds": ttl,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @xframe_options_sameorigin
     @action(detail=True, methods=['get'], url_path=r'download-material/(?P<file_id>[^/.]+)')
@@ -3992,7 +4103,7 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
             best_info = module_best_score_map.get(m.id)
             best_sc = best_info[0] if best_info else None
             tot_p = int(best_info[1]) if (best_info and best_info[1]) else (total_required or 5)
-            is_completed = is_assessment_passed(best_sc, tot_p)
+            is_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id))
         else:
             is_completed = (total_required > 0 and answered_required == total_required)
 
@@ -4843,7 +4954,7 @@ class AdminOversightViewSet(viewsets.ViewSet):
                         best_entry = best_scores.get(m.id)
                         best_sc = best_entry[0] if best_entry else None
                         tot_p = int(best_entry[1]) if (best_entry and best_entry[1]) else (total_req or 5)
-                        is_mod_completed = is_assessment_passed(best_sc, tot_p)
+                        is_mod_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id))
                     else:
                         is_mod_completed = (total_req > 0 and answered_req == total_req)
                     if is_mod_completed:
@@ -6230,9 +6341,10 @@ class ReportsViewSet(viewsets.ViewSet):
                     m_level_name = m.level.name if m.level else None
 
                     if is_tested:
-                        # Dynamic 50% passing rule: ceil(total_questions * 0.5)
-                        passing_score = get_minimum_passing_score(int(tot_possible))
-                        has_passed = is_assessment_passed(best_score, int(tot_possible))
+                        # Dynamic 50% passing rule for regular modules; 80% (8/10) for BD Desk modules
+                        mod_pass_ratio = get_module_passing_ratio(m.id)
+                        passing_score = get_minimum_passing_score(int(tot_possible), passing_ratio=mod_pass_ratio)
+                        has_passed = is_assessment_passed(best_score, int(tot_possible), passing_ratio=mod_pass_ratio)
                         latest_completed = bool(latest_att and latest_att.is_completed)
 
                         pct_score = None
@@ -6727,9 +6839,10 @@ class ReportsViewSet(viewsets.ViewSet):
             lid = att.learner_id
             mid = att.module_id
             tot = float(att.total_possible) if att.total_possible is not None else 5.0
-            passing_score = get_minimum_passing_score(int(tot))
+            mod_pass_ratio = get_module_passing_ratio(mid)
+            passing_score = get_minimum_passing_score(int(tot), passing_ratio=mod_pass_ratio)
             sc = att.score
-            is_pass = is_assessment_passed(sc, int(tot))
+            is_pass = is_assessment_passed(sc, int(tot), passing_ratio=mod_pass_ratio)
             pct = round((sc / tot * 100.0), 1) if (sc is not None and tot > 0) else None
             dt = att.completed_at or att.started_at
 
@@ -8602,6 +8715,211 @@ class ProjectSubmissionViewSet(viewsets.ModelViewSet):
             raise Http404("Unable to read submission file.")
 
 
+class BDDeskAssessmentResultView(APIView):
+    """
+    Server-to-server HMAC-authenticated webhook receiver for BD Desk assessment results.
+    - Authenticated via X-BD-Desk-Timestamp + X-BD-Desk-Signature (BD_DESK_WEBHOOK_SECRET).
+    - Identity (learner_id, module_id, launch_seq) is derived strictly from the LMS-signed
+      launch_token (BD_DESK_LAUNCH_SIGNING_KEY).
+    - Stores ONLY the latest result per (learner, bd_desk_module) in attempt_number=1.
+    - Deduplicates event_id atomically via ExternalWebhookEvent inside the same transaction.
+    - Rejects stale sessions with older launch_seq without overwriting newer results.
+    - Never logs launch tokens or secrets.
+    """
+    authentication_classes = []
+    permission_classes = []
 
+    def post(self, request, *args, **kwargs):
+        timestamp_header = request.META.get("HTTP_X_BD_DESK_TIMESTAMP", "")
+        signature_header = request.META.get("HTTP_X_BD_DESK_SIGNATURE", "")
+        raw_body = request.body or b""
 
+        try:
+            verify_webhook_signature(raw_body, timestamp_header, signature_header)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk webhook authentication is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except PermissionError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        data = request.data if isinstance(request.data, dict) else {}
+        event_id = str(data.get("event_id") or "").strip()
+        launch_token = data.get("launch_token") or ""
+        correct_answers = data.get("correct_answers")
+        total_questions = data.get("total_questions")
+
+        if not event_id or len(event_id) > 128:
+            return Response({"error": "Valid event_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            token_payload = verify_launch_token(launch_token)
+        except RuntimeError:
+            return Response(
+                {"error": "BD Desk launch signing is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        learner_id = token_payload["learner_id"]
+        module_id = token_payload["module_id"]
+        token_launch_seq = token_payload["launch_seq"]
+
+        # Reject if optional JSON learner_id/module_id conflicts with verified token
+        if data.get("learner_id") is not None and int(data["learner_id"]) != learner_id:
+            return Response({"error": "learner_id does not match launch token."}, status=status.HTTP_400_BAD_REQUEST)
+        if data.get("module_id") is not None and int(data["module_id"]) != module_id:
+            return Response({"error": "module_id does not match launch token."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Validate BD Desk 10-question assessment bounds
+        if (
+            isinstance(total_questions, bool)
+            or isinstance(correct_answers, bool)
+            or not isinstance(total_questions, int)
+            or not isinstance(correct_answers, int)
+        ):
+            return Response(
+                {"error": "correct_answers and total_questions must be integers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if total_questions != BD_DESK_TOTAL_QUESTIONS:
+            return Response(
+                {"error": f"BD Desk assessments must have exactly {BD_DESK_TOTAL_QUESTIONS} questions."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if correct_answers < 0 or correct_answers > BD_DESK_TOTAL_QUESTIONS:
+            return Response(
+                {"error": f"correct_answers must be between 0 and {BD_DESK_TOTAL_QUESTIONS}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        learner = User.objects.filter(pk=learner_id, is_active=True).first()
+        if not learner:
+            return Response({"error": "Active learner not found."}, status=status.HTTP_403_FORBIDDEN)
+
+        if not is_bd_desk_module(module_id):
+            return Response(
+                {"error": "Target module is not mapped to the approved BD Desk external training."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        module = _scope_module_qs(learner).filter(pk=module_id).first()
+        if not module:
+            return Response(
+                {"error": "User does not have active assignment access to this BD Desk module."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        percentage = round((correct_answers / float(BD_DESK_TOTAL_QUESTIONS)) * 100.0, 2)
+        result_label = "PASS" if correct_answers >= BD_DESK_MIN_PASS_SCORE else "FAIL"
+        server_now = timezone.now()
+
+        with transaction.atomic():
+            # 1. Atomic event deduplication inside the same transaction via nested savepoint
+            try:
+                with transaction.atomic():
+                    ExternalWebhookEvent.objects.create(event_id=event_id, source="BD_DESK")
+            except IntegrityError:
+                existing = ModuleAssessmentAttempt.objects.filter(
+                    module=module, learner=learner, attempt_number=1
+                ).first()
+                return Response(
+                    {
+                        "duplicate": True,
+                        "stale": False,
+                        "overwritten": False,
+                        "attempt_id": existing.id if existing else None,
+                        "learner_id": learner.id,
+                        "module_id": module.id,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+            # 2. Lock or create the single latest-result row (attempt_number=1) safely
+            attempt = (
+                ModuleAssessmentAttempt.objects.order_by()
+                .select_for_update(of=("self",))
+                .filter(module=module, learner=learner, attempt_number=1)
+                .first()
+            )
+            created = False
+            if attempt is None:
+                try:
+                    with transaction.atomic():
+                        attempt = ModuleAssessmentAttempt.objects.create(
+                            module=module,
+                            learner=learner,
+                            attempt_number=1,
+                            score=float(correct_answers),
+                            total_possible=float(BD_DESK_TOTAL_QUESTIONS),
+                            percentage=percentage,
+                            is_completed=True,
+                            completed_at=server_now,
+                            external_launch_seq=token_launch_seq,
+                        )
+                        created = True
+                except IntegrityError:
+                    attempt = (
+                        ModuleAssessmentAttempt.objects.order_by()
+                        .select_for_update(of=("self",))
+                        .get(module=module, learner=learner, attempt_number=1)
+                    )
+
+            if not created:
+                # Reject older launch sessions without overwriting newer results
+                if attempt.external_launch_seq is not None and token_launch_seq < attempt.external_launch_seq:
+                    return Response(
+                        {
+                            "duplicate": False,
+                            "stale": True,
+                            "overwritten": False,
+                            "attempt_id": attempt.id,
+                            "learner_id": learner.id,
+                            "module_id": module.id,
+                            "launch_seq": attempt.external_launch_seq,
+                            "correct_answers": int(attempt.score),
+                            "total_questions": int(attempt.total_possible),
+                            "percentage": attempt.percentage,
+                            "result": "PASS" if attempt.score >= BD_DESK_MIN_PASS_SCORE else "FAIL",
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+
+                attempt.score = float(correct_answers)
+                attempt.total_possible = float(BD_DESK_TOTAL_QUESTIONS)
+                attempt.percentage = percentage
+                attempt.is_completed = True
+                attempt.completed_at = server_now
+                attempt.external_launch_seq = token_launch_seq
+                attempt.save(
+                    update_fields=[
+                        "score",
+                        "total_possible",
+                        "percentage",
+                        "is_completed",
+                        "completed_at",
+                        "external_launch_seq",
+                    ]
+                )
+
+        return Response(
+            {
+                "duplicate": False,
+                "stale": False,
+                "overwritten": not created,
+                "attempt_id": attempt.id,
+                "learner_id": learner.id,
+                "module_id": module.id,
+                "launch_seq": token_launch_seq,
+                "correct_answers": correct_answers,
+                "total_questions": BD_DESK_TOTAL_QUESTIONS,
+                "percentage": percentage,
+                "result": result_label,
+                "completed_at": attempt.completed_at.isoformat(),
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )

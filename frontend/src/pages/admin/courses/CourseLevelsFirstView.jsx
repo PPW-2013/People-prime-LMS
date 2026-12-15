@@ -337,12 +337,12 @@ export default function CourseLevelsFirstView({
                               style={{ padding: "4px 8px", fontSize: "11px", whiteSpace: "nowrap" }}
                               title="Open module learning content in a new browser tab"
                             >
-                              &#x2197; Open in Tab
+                              &#x2197; Open
                             </button>
                             <ActionMenu
                               actions={[
                                 {
-                                  label: "Open in New Tab",
+                                  label: "Open",
                                   icon: "↗",
                                   onClick: () => handleOpenModuleInNewTab(effectiveCourse?.id || m.course, m.id),
                                   title: "Launch interactive module reader in a new browser tab",

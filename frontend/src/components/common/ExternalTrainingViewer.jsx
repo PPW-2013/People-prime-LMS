@@ -1,19 +1,26 @@
 import { useState } from "react";
+import { apiClient } from "../../services/api";
 
-const APPROVED_BD_DESK_URL =
+export const APPROVED_BD_DESK_URL =
   "https://people-prime-bd-desk-preview.mehertalentdesk.workers.dev/training";
 
 /**
  * ExternalTrainingViewer
  *
- * Embedded viewer for approved external web training materials (BD Desk Training).
- * - Validates that the URL matches the fixed approved HTTPS URL (never renders arbitrary URLs).
- * - Displays a loading indicator while the iframe loads.
- * - Provides an "Open in New Tab" fallback if the external site blocks iframe embedding.
- * - Preserves browser iframe security restrictions via sandbox attributes.
+ * Launch view for approved external web training materials (BD Desk Training).
+ * - Validates that the base URL matches the fixed approved HTTPS URL (never opens arbitrary URLs).
+ * - When moduleId is provided, requests a signed launch URL from POST /api/modules/{moduleId}/bd-desk-launch/
+ *   and opens it in a new browser tab with noopener,noreferrer.
+ * - Preserves Back navigation and keeps the original LMS tab open.
  */
-export default function ExternalTrainingViewer({ url, title = "BD Desk Training", onBack = null }) {
-  const [iframeLoaded, setIframeLoaded] = useState(false);
+export default function ExternalTrainingViewer({
+  url,
+  title = "BD Desk Training",
+  moduleId = null,
+  onBack = null,
+}) {
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState(null);
 
   const normalizedUrl = (url || "").trim();
   const isApprovedUrl = normalizedUrl === APPROVED_BD_DESK_URL;
@@ -37,6 +44,61 @@ export default function ExternalTrainingViewer({ url, title = "BD Desk Training"
     );
   }
 
+  const isApprovedLaunchUrl = (candidateUrl) => {
+    try {
+      const approved = new URL(APPROVED_BD_DESK_URL);
+      const parsed = new URL(candidateUrl);
+      return (
+        parsed.protocol === "https:" &&
+        parsed.origin === approved.origin &&
+        parsed.hostname === approved.hostname &&
+        parsed.port === approved.port &&
+        parsed.pathname === approved.pathname
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const handleOpenTraining = async () => {
+    if (launching) return;
+    setLaunchError(null);
+
+    if (!moduleId) {
+      window.open(normalizedUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+
+    // Open blank tab synchronously inside the click handler to avoid popup blockers
+    const popup = window.open("", "_blank");
+    if (popup) {
+      popup.opener = null;
+    }
+
+    setLaunching(true);
+    try {
+      const res = await apiClient(`/modules/${moduleId}/bd-desk-launch/`, {
+        method: "POST",
+      });
+      const targetUrl = (res?.launch_url || "").trim();
+      if (!isApprovedLaunchUrl(targetUrl)) {
+        if (popup && !popup.closed) popup.close();
+        setLaunchError("Received an unapproved launch URL from the server.");
+        return;
+      }
+      if (popup && !popup.closed) {
+        popup.location.replace(targetUrl);
+      } else {
+        window.open(targetUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      if (popup && !popup.closed) popup.close();
+      setLaunchError(err.message || "Unable to start BD Desk training session. Please try again.");
+    } finally {
+      setLaunching(false);
+    }
+  };
+
   return (
     <div
       style={{
@@ -44,7 +106,7 @@ export default function ExternalTrainingViewer({ url, title = "BD Desk Training"
         flexDirection: "column",
         width: "100%",
         height: "100%",
-        minHeight: "600px",
+        minHeight: "420px",
         backgroundColor: "var(--bg-card, #ffffff)",
         border: "1px solid var(--border-color, #e2e8f0)",
         borderRadius: "8px",
@@ -90,79 +152,94 @@ export default function ExternalTrainingViewer({ url, title = "BD Desk Training"
             {title}
           </strong>
         </div>
-
-        <a
-          href={normalizedUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="btn btn-secondary"
-          style={{
-            fontSize: "12px",
-            padding: "5px 12px",
-            textDecoration: "none",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-          }}
-        >
-          Open in New Tab ↗
-        </a>
       </div>
 
-      {/* Fallback notice */}
+      {/* Primary Launch Section */}
       <div
         style={{
-          padding: "6px 16px",
-          fontSize: "11px",
-          color: "var(--text-secondary, #64748b)",
-          backgroundColor: "var(--bg-secondary, #f8fafc)",
-          borderBottom: "1px solid var(--border-color, #e2e8f0)",
+          flex: 1,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          textAlign: "center",
+          padding: "40px 24px",
+          gap: "16px",
         }}
       >
-        If the embedded training does not display due to browser or site framing policies, use{" "}
-        <a href={normalizedUrl} target="_blank" rel="noopener noreferrer" style={{ fontWeight: "600" }}>
-          Open in New Tab
-        </a>
-        .
-      </div>
+        <div style={{ fontSize: "40px", lineHeight: 1 }} aria-hidden="true">
+          🌐
+        </div>
+        <h3
+          style={{
+            margin: 0,
+            fontSize: "18px",
+            fontWeight: "600",
+            color: "var(--text-main, #0f172a)",
+          }}
+        >
+          {title}
+        </h3>
+        <p
+          style={{
+            margin: 0,
+            maxWidth: "480px",
+            fontSize: "13px",
+            lineHeight: "1.6",
+            color: "var(--text-secondary, #64748b)",
+          }}
+        >
+          This external training module opens in a separate browser tab. Your People Prime LMS session
+          will remain open in this tab so you can return at any time.
+        </p>
 
-      {/* Iframe Container */}
-      <div style={{ position: "relative", flex: 1, minHeight: "540px", backgroundColor: "#ffffff" }}>
-        {!iframeLoaded && (
+        {launchError && (
           <div
-            role="status"
-            style={{
-              position: "absolute",
-              inset: 0,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "10px",
-              backgroundColor: "var(--bg-secondary, #f8fafc)",
-              zIndex: 1,
-            }}
+            className="alert alert-error"
+            role="alert"
+            style={{ maxWidth: "480px", fontSize: "12px", padding: "8px 12px" }}
           >
-            <div className="spinner"></div>
-            <span style={{ fontSize: "13px", color: "var(--text-secondary, #64748b)" }}>
-              Loading {title}...
-            </span>
+            {launchError}
           </div>
         )}
-        <iframe
-          src={normalizedUrl}
-          title={title}
-          onLoad={() => setIframeLoaded(true)}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-          referrerPolicy="no-referrer"
+
+        <div
           style={{
-            width: "100%",
-            height: "100%",
-            minHeight: "540px",
-            border: "none",
-            display: "block",
+            display: "flex",
+            alignItems: "center",
+            gap: "12px",
+            flexWrap: "wrap",
+            justifyContent: "center",
+            marginTop: "6px",
           }}
-        />
+        >
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={handleOpenTraining}
+            disabled={launching}
+            style={{
+              fontSize: "14px",
+              fontWeight: "600",
+              padding: "10px 22px",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "8px",
+            }}
+          >
+            {launching ? "Opening..." : "Open"}
+          </button>
+          {onBack && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onBack}
+              style={{ fontSize: "13px", padding: "10px 16px" }}
+            >
+              ← Back
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

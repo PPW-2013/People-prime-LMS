@@ -39,6 +39,7 @@ from core.api_views import (
     TrainingFileMappingViewSet,
     ProjectViewSet,
     ProjectSubmissionViewSet,
+    BDDeskAssessmentResultView,
 )
 
 from core.ai_question_views import (
@@ -76,5 +77,6 @@ urlpatterns = [
     path("admin/ai-question-generator/materials/", AdminAIQuestionMaterialsView.as_view(), name="admin-ai-question-materials"),
     path("admin/ai-question-generator/generate/", AdminAIGenerateQuestionsView.as_view(), name="admin-ai-question-generate"),
     path("admin/ai-question-generator/approve/", AdminAIApproveQuestionsView.as_view(), name="admin-ai-question-approve"),
+    path("integrations/bd-desk/assessment-results/", BDDeskAssessmentResultView.as_view(), name="bd-desk-assessment-results"),
     path("", include(router.urls)),
 ]
