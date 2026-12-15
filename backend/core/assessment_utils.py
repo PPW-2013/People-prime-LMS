@@ -25,7 +25,7 @@ def get_minimum_passing_score(total_questions: int, passing_ratio: float = 0.5) 
     return math.ceil(tot * float(passing_ratio))
 
 
-def is_assessment_passed(score, total_questions: int, passing_ratio: float = 0.5) -> bool:
+def is_assessment_passed(score, total_questions: int, passing_ratio: float = 0.5, *, graded_result=None) -> bool:
     """
     Determines whether an attempt score meets or exceeds the required passing threshold.
     Returns False if score is None or total_questions <= 0.
@@ -33,6 +33,8 @@ def is_assessment_passed(score, total_questions: int, passing_ratio: float = 0.5
     if score is None:
         return False
 
+    if graded_result is not None:
+        return graded_result
     min_score = get_minimum_passing_score(total_questions, passing_ratio=passing_ratio)
     if min_score <= 0:
         return False

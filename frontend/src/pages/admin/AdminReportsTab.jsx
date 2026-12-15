@@ -1,3 +1,4 @@
+import BdTrainingReport from '../../components/common/BdTrainingReport';
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { apiClient } from "../../services/api";
 
@@ -274,6 +275,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
   if (isLearnerPortal) {
     return (
       <div className="reports-container">
+        <BdTrainingReport showLearner={false} />
         {overviewLoading ? (
           <div className="card" style={{ textAlign: "center", padding: "50px" }}>
             <div className="spinner" style={{ margin: "0 auto 16px" }}></div>
@@ -428,6 +430,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
   // =========================================================================
   return (
     <div className="reports-container">
+      <BdTrainingReport />
       {/* Top Section Navigation Tabs */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px", flexWrap: "wrap", gap: "12px" }}>
         <div>

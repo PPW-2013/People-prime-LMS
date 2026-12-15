@@ -4,13 +4,17 @@ BD Desk External Web Training integration helpers.
 Security guarantees:
 - Separate secrets:
   * BD_DESK_LAUNCH_SIGNING_KEY (LMS-only) for signing/verifying launch tokens.
-  * BD_DESK_WEBHOOK_SECRET (shared with BD Desk Worker) for HMAC-SHA256 webhook verification.
+  * BD_DESK_WEBHOOK_PUBLIC_KEY pins the Worker signing identity.
+  * BD_DESK_WEBHOOK_SECRET enables HMAC mode when no public key is configured.
 - Missing secrets fail closed.
 - Launch tokens and secrets are NEVER logged.
 - Per-(learner, module) launch sequences increment monotonically using PostgreSQL row locks
   with nested savepoint/retry for simultaneous first-time launches.
 """
 import base64
+import binascii
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import hashlib
 import hmac
 import json
@@ -179,13 +183,14 @@ def build_bd_desk_launch_url(token: str) -> str:
 
 def verify_webhook_signature(raw_body: bytes, timestamp_header: str, signature_header: str) -> None:
     """
-    Verify server-to-server HMAC-SHA256 webhook signature using BD_DESK_WEBHOOK_SECRET
-    and enforce timestamp freshness window.
+    Verify timestamp freshness and the signed raw body. Pinning an Ed25519
+    public key disables the shared-secret fallback.
     Raises RuntimeError if secret unset; PermissionError on bad signature; ValueError on bad/expired timestamp.
     """
     secret = getattr(settings, "BD_DESK_WEBHOOK_SECRET", "")
-    if not secret:
-        raise RuntimeError("BD_DESK_WEBHOOK_SECRET is not configured.")
+    public_key = getattr(settings, "BD_DESK_WEBHOOK_PUBLIC_KEY", "")
+    if not public_key and not secret:
+        raise RuntimeError("BD Desk webhook signature verification is not configured.")
 
     if not timestamp_header or not signature_header:
         raise PermissionError("Missing webhook authentication headers.")
@@ -201,6 +206,19 @@ def verify_webhook_signature(raw_body: bytes, timestamp_header: str, signature_h
         raise ValueError("Webhook timestamp is outside the permitted window.")
 
     signed_payload = f"{ts}.".encode("utf-8") + raw_body
+    if public_key:
+        try:
+            verifier = Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key, validate=True))
+        except (ValueError, binascii.Error) as exc:
+            raise RuntimeError("Invalid BD Desk webhook public key configuration.") from exc
+        if not signature_header.startswith("ed25519="):
+            raise PermissionError("An Ed25519 signature is required.")
+        try:
+            signature = base64.b64decode(signature_header[8:], validate=True)
+            verifier.verify(signature, signed_payload)
+        except (ValueError, binascii.Error, InvalidSignature) as exc:
+            raise PermissionError("Invalid webhook signature.") from exc
+        return
     expected_hex = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     provided_sig = str(signature_header).strip()
     if provided_sig.startswith("sha256="):

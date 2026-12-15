@@ -630,6 +630,7 @@ class ModuleAssessmentAttempt(models.Model):
         blank=True,
         help_text="Timestamp when this attempt was completed.",
     )
+    external_passed = models.BooleanField(null=True, blank=True)
     external_launch_seq = models.PositiveBigIntegerField(
         null=True,
         blank=True,
@@ -647,6 +648,22 @@ class ModuleAssessmentAttempt(models.Model):
 
     def __str__(self):
         return f"{self.learner.username} - {self.module.name} (Attempt {self.attempt_number}): {self.score}/{self.total_possible}"
+
+
+class BDDeskAttempt(models.Model):
+    learner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    module = models.ForeignKey(Module, on_delete=models.CASCADE)
+    assessment_id = models.CharField(max_length=16)
+    attempt_id = models.CharField(max_length=128)
+    trace_id = models.CharField(max_length=128)
+    score = models.PositiveSmallIntegerField()
+    total = models.PositiveSmallIntegerField()
+    mandatory_passed = models.BooleanField(null=True)
+    passed = models.BooleanField()
+    completed_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["learner", "module", "attempt_id"], name="unique_bd_attempt")]
 
 
 class ExternalLaunchCounter(models.Model):
