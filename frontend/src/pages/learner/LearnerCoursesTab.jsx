@@ -165,7 +165,8 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
       .sort((a, b) => (a.order || 0) - (b.order || 0));
 
     const openModuleViewer = (mod) => {
-      if ((mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
+      // Assigned learners need the module viewer to request an LMS-signed launch.
+      if (isAdminPreview && (mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
         setBdDeskLaunchUrl(APPROVED_BD_DESK_URL);
         return;
       }
