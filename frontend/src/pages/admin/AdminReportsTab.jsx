@@ -1,6 +1,40 @@
 import BdTrainingReport from '../../components/common/BdTrainingReport';
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useEffectEvent } from "react";
 import { apiClient } from "../../services/api";
+
+function TrainingHistory({ result, formatDate }) {
+  const training = result.bd_training;
+  if (!training) return null;
+  return (
+    <div style={{ fontWeight: 400, marginTop: 4, lineHeight: 1.6 }}>
+      <strong>{training.assessment}</strong> · Best {result.best_score_display}
+      <div>Lesson pass mark 4/5 (80%)</div>
+      <div>Final requires {training.final_pass_score}/{training.final_total} and all mandatory answers correct.</div>
+      {result.history?.length > 0 && (
+        <details>
+          <summary style={{ cursor: "pointer" }}>Attempt history ({result.history.length})</summary>
+          <ol style={{ paddingLeft: 20 }}>
+            {result.history.map((attempt, index) => (
+              <li key={index}>
+                {attempt.assessment} · {attempt.score}/{attempt.total} · {attempt.passed ? "Passed" : "Retry"}
+                <div>{formatDate(attempt.completed_at)}</div>
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function LessonProgress({ training }) {
+  return (
+    <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+      {training.lessons_passed}/{training.lesson_count} lessons passed ({training.lesson_percentage}%)
+      <div>{training.next_step.startsWith("Lesson ") ? "Next · " : ""}{training.next_step}</div>
+    </div>
+  );
+}
 
 export default function ReportsView({ portalRole = "ADMIN" }) {
   // If rendered in Learner Portal, maintain the exact legacy view and behavior
@@ -42,7 +76,6 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
 
   // Metadata dropdown options
   const [coursesList, setCoursesList] = useState([]);
-  const [levelsList, setLevelsList] = useState([]);
   const [trainersList, setTrainersList] = useState([]);
   const [groupsList, setGroupsList] = useState([]);
 
@@ -89,7 +122,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
   // 2. Fetch Learner Enrollments Table (Section B - Scalable & Paginated)
   // -------------------------------------------------------------------------
   const fetchTableData = useCallback(
-    async (pageToLoad = currentPage, customPageSize = pageSize) => {
+    async (pageToLoad = currentPage, customPageSize = pageSize, reset = false) => {
       if (isLearnerPortal) return;
       setTableLoading(true);
       setTableError(null);
@@ -98,13 +131,15 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
         params.set("page", pageToLoad);
         params.set("page_size", customPageSize);
 
-        if (searchQuery.trim()) params.set("search", searchQuery.trim());
-        if (selectedCourseFilter !== "ALL") params.set("course", selectedCourseFilter);
-        if (selectedLevelFilter !== "ALL") params.set("level", selectedLevelFilter);
-        if (selectedTrainerFilter !== "ALL") params.set("trainer", selectedTrainerFilter);
-        if (selectedGroupFilter !== "ALL") params.set("group", selectedGroupFilter);
-        if (selectedEnrollmentStatus !== "ALL") params.set("enrollment_status", selectedEnrollmentStatus);
-        if (selectedAssessmentStatus !== "ALL") params.set("assessment_status", selectedAssessmentStatus);
+        if (!reset) {
+          if (searchQuery.trim()) params.set("search", searchQuery.trim());
+          if (selectedCourseFilter !== "ALL") params.set("course", selectedCourseFilter);
+          if (selectedLevelFilter !== "ALL") params.set("level", selectedLevelFilter);
+          if (selectedTrainerFilter !== "ALL") params.set("trainer", selectedTrainerFilter);
+          if (selectedGroupFilter !== "ALL") params.set("group", selectedGroupFilter);
+          if (selectedEnrollmentStatus !== "ALL") params.set("enrollment_status", selectedEnrollmentStatus);
+          if (selectedAssessmentStatus !== "ALL") params.set("assessment_status", selectedAssessmentStatus);
+        }
 
         const data = await apiClient(`/reports/learner-enrollments-table/?${params.toString()}`);
         setTableData(data.results || []);
@@ -138,9 +173,8 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
     if (isLearnerPortal) return;
     async function loadMetadata() {
       try {
-        const [crss, lvls, grps, trns] = await Promise.allSettled([
+        const [crss, grps, trns] = await Promise.allSettled([
           apiClient("/reports/course-progress/"),
-          apiClient("/course-levels/"),
           apiClient("/learner-groups/"),
           portalRole === "ADMIN" ? apiClient("/admin/trainers/") : Promise.resolve([]),
         ]);
@@ -153,11 +187,6 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
               name: c.course_name || c.level_name,
             }))
           );
-        }
-
-        if (lvls.status === "fulfilled") {
-          const raw = Array.isArray(lvls.value) ? lvls.value : lvls.value?.results || [];
-          setLevelsList(raw);
         }
 
         if (grps.status === "fulfilled") {
@@ -176,15 +205,23 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
     loadMetadata();
   }, [isLearnerPortal, portalRole]);
 
-  // Initial load
-  useEffect(() => {
+  const loadReports = useEffectEvent(() => {
     if (isLearnerPortal) {
       fetchLegacyOverview();
     } else {
       fetchKPIs();
       fetchTableData(1, pageSize);
     }
-  }, [isLearnerPortal, fetchKPIs, fetchLegacyOverview]);
+  });
+
+  useEffect(() => {
+    // Skip a discarded mount before starting the report requests.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) loadReports();
+    });
+    return () => { cancelled = true; };
+  }, [portalRole]);
 
   // Handle Search / Filter Trigger (resets to page 1)
   const handleApplyFilters = (e) => {
@@ -202,9 +239,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
     setSelectedEnrollmentStatus("ALL");
     setSelectedAssessmentStatus("ALL");
     setCurrentPage(1);
-    setTimeout(() => {
-      fetchTableData(1, pageSize);
-    }, 0);
+    fetchTableData(1, pageSize, true);
   };
 
   // Handle Page Change
@@ -334,7 +369,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                           <div style={{ fontSize: "11px", textTransform: "uppercase", color: "var(--text-secondary)", fontWeight: "600" }}>
                             Overall Progress
                           </div>
-                          <div style={{ fontSize: "18px", fontWeight: "700", color: lp.overall_progress_percentage === 100 ? "var(--status-success)" : "var(--color-primary, #2563eb)" }}>
+                          <div style={{ fontSize: "18px", fontWeight: "700", color: lp.enrollment_status === "COMPLETED" ? "var(--status-success)" : "var(--color-primary, #2563eb)" }}>
                             {lp.overall_progress_percentage}%
                           </div>
                         </div>
@@ -364,7 +399,9 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                             <tbody>
                               {lp.assessment_results.map((ar) => (
                                 <tr key={ar.module_id} style={{ borderBottom: "1px solid rgba(0,0,0,0.04)" }}>
-                                  <td style={{ padding: "8px", fontWeight: "500", color: "var(--text-main)" }}>{ar.module_name}</td>
+                                  <td style={{ padding: "8px", fontWeight: "500", color: "var(--text-main)" }}>{ar.module_name}
+                                    <TrainingHistory result={ar} formatDate={formatDate} />
+                                  </td>
                                   <td style={{ padding: "8px", textAlign: "center", fontFamily: "var(--font-mono)" }}>{ar.score_display}</td>
                                   <td style={{ padding: "8px", textAlign: "center" }}>
                                     <span className={`badge ${ar.result === "PASS" ? "badge-success" : ar.result === "FAIL" ? "badge-error" : "badge-secondary"}`} style={{ fontSize: "10px", padding: "2px 6px" }}>
@@ -401,7 +438,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                                 <tr key={mp.module_id || mIdx} style={{ borderBottom: "1px solid rgba(0,0,0,0.04)" }}>
                                   <td style={{ padding: "8px 12px", fontWeight: "500" }}>{mp.module_name}</td>
                                   <td style={{ padding: "8px 12px", textAlign: "center" }}>
-                                    {mp.total_required_questions > 0 ? `${mp.answered_required_questions}/${mp.total_required_questions} answered` : "Reading material"}
+                                    {mp.bd_training ? <LessonProgress training={mp.bd_training} /> : mp.total_required_questions > 0 ? `${mp.answered_required_questions}/${mp.total_required_questions} answered` : "Reading material"}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>
                                     <span className={`badge ${mp.status === "COMPLETED" ? "badge-success" : mp.status === "IN PROGRESS" ? "badge-info" : "badge-secondary"}`} style={{ fontSize: "10px", padding: "2px 6px" }}>
@@ -703,7 +740,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                       Latest Assessment Results Distribution
                     </h3>
                     <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                      Pass threshold: Dynamic 50%
+                      Pass marks vary by assessment
                     </span>
                   </div>
 
@@ -713,7 +750,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                         {kpiData?.assessment_stats?.passed ?? 0}
                       </div>
                       <div style={{ fontSize: "12px", fontWeight: "600", color: "var(--text-secondary)", marginTop: "2px" }}>
-                        Passed Modules
+                        Latest passes
                       </div>
                     </div>
 
@@ -722,7 +759,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                         {kpiData?.assessment_stats?.failed ?? 0}
                       </div>
                       <div style={{ fontSize: "12px", fontWeight: "600", color: "var(--text-secondary)", marginTop: "2px" }}>
-                        Failed Modules
+                        Latest failures
                       </div>
                     </div>
                   </div>
@@ -983,6 +1020,9 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                         {/* Course */}
                         <td style={{ padding: "12px 16px" }}>
                           <div style={{ fontWeight: "600", color: "var(--text-main)" }}>{row.course_name || row.level_name}</div>
+                          {row.bd_training?.map((training, index) => (
+                            <LessonProgress key={index} training={training} />
+                          ))}
                           {row.level_name && row.level_name !== row.course_name && (
                             <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>{row.level_name}</div>
                           )}
@@ -1002,7 +1042,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                                 style={{
                                   height: "100%",
                                   width: `${row.overall_progress_percentage}%`,
-                                  background: row.overall_progress_percentage === 100 ? "var(--status-success)" : "var(--color-primary, #2563eb)",
+                                  background: row.enrollment_status === "COMPLETED" ? "var(--status-success)" : "var(--color-primary, #2563eb)",
                                   borderRadius: "3px",
                                 }}
                               />
@@ -1020,6 +1060,11 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
 
                         {/* Current Assessment */}
                         <td style={{ padding: "12px 14px", textAlign: "center" }}>
+                          {row.bd_training?.map((training, index) => (
+                            <div key={index} style={{ marginBottom: 4 }}>
+                              {training.assessment} · {training.score_display}
+                            </div>
+                          ))}
                           {row.assessment_status === "PASS" ? (
                             <span className="badge badge-success" style={{ fontSize: "10px", padding: "2px 8px", fontWeight: "700" }}>
                               PASS {row.assessment_average_pct !== null && row.assessment_average_pct !== undefined ? `(${row.assessment_average_pct}%)` : ""}
@@ -1241,10 +1286,10 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                     <div style={{ marginBottom: "16px" }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
                         <div style={{ fontSize: "12px", fontWeight: "700", textTransform: "uppercase", color: "var(--text-secondary)" }}>
-                          Assessment Submissions ({enr.assessment_results?.length ?? 0})
+                          Assessment Results ({enr.assessment_results?.length ?? 0})
                         </div>
                         <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                          Current Result based on Latest Attempt &bull; Pass Threshold: 60%
+                          Latest result per module
                         </span>
                       </div>
                       <div style={{ overflowX: "auto", border: "1px solid var(--border-color)", borderRadius: "4px", background: "#fff" }}>
@@ -1263,7 +1308,9 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                             {enr.assessment_results && enr.assessment_results.length > 0 ? (
                               enr.assessment_results.map((ar) => (
                                 <tr key={ar.module_id} style={{ borderBottom: "1px solid rgba(0,0,0,0.04)" }}>
-                                  <td style={{ padding: "8px 12px", fontWeight: "500" }}>{ar.module_name}</td>
+                                  <td style={{ padding: "8px 12px", fontWeight: "500" }}>{ar.module_name}
+                                    <TrainingHistory result={ar} formatDate={formatDate} />
+                                  </td>
                                   <td style={{ padding: "8px 12px", textAlign: "center", fontFamily: "var(--font-mono)", fontWeight: "600" }}>
                                     {ar.score_display} {ar.percentage !== null && ar.percentage !== undefined ? `(${ar.percentage}%)` : ""}
                                   </td>
@@ -1320,7 +1367,7 @@ export default function ReportsView({ portalRole = "ADMIN" }) {
                                 <tr key={mp.module_id || mIdx} style={{ borderBottom: "1px solid rgba(0,0,0,0.04)" }}>
                                   <td style={{ padding: "8px 12px", fontWeight: "500" }}>{mp.module_name}</td>
                                   <td style={{ padding: "8px 12px", textAlign: "center" }}>
-                                    {mp.total_required_questions > 0
+                                    {mp.bd_training ? <LessonProgress training={mp.bd_training} /> : mp.total_required_questions > 0
                                       ? `${mp.answered_required_questions}/${mp.total_required_questions} answered`
                                       : "Learning reading material"}
                                   </td>
