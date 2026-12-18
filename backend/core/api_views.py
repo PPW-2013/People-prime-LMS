@@ -62,6 +62,7 @@ from core.models import (
 from core.assessment_utils import get_minimum_passing_score, is_assessment_passed
 from core.bd_desk_integration import (
     build_bd_desk_launch_url,
+    get_bd_desk_module_ids,
     get_module_passing_ratio,
     is_bd_desk_module,
     next_launch_sequence,
@@ -69,6 +70,7 @@ from core.bd_desk_integration import (
     verify_webhook_signature,
 )
 from core import bd_desk_attempts
+from core.bd_training_reports import training_progress
 from rest_framework.pagination import PageNumberPagination
 from core.permissions import IsLMSAdmin
 from core.audit_utils import generate_audit_description
@@ -6002,6 +6004,9 @@ class ReportsViewSet(viewsets.ViewSet):
     """
     permission_classes = [IsAuthenticated]
 
+    # Each DRF view instance serves one request, scoped to its authorized curriculum.
+    _bd_progress = None
+
     def _get_published_modules_for_assignments(self, assignments):
         """
         Resolves distinct published Modules granted by *assignments* (Course, Level, or Module).
@@ -6192,7 +6197,16 @@ class ReportsViewSet(viewsets.ViewSet):
         completed_modules = 0
         has_started_any = len(answered_q_ids) > 0 or len(attempts) > 0
 
+        partial_progress = 0.0
         for m in unique_modules:
+            bd = (self._bd_progress or {}).get((learner.id, m.id))
+            if bd:
+                has_started_any = True
+                if bd.completed:
+                    completed_modules += 1
+                else:
+                    partial_progress += bd.fraction
+                continue
             req_set = module_req_map.get(m.id, set())
             total_req = len(req_set)
             answered_req = len(req_set.intersection(answered_q_ids))
@@ -6207,7 +6221,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 if total_req > 0 and answered_req == total_req:
                     completed_modules += 1
 
-        percentage = round((completed_modules / total_modules) * 100.0, 1)
+        percentage = round((completed_modules + partial_progress) * 100 / total_modules, 2 if partial_progress else 1)
 
         if completed_modules == total_modules and total_modules > 0:
             status_label = "COMPLETED"
@@ -6308,6 +6322,7 @@ class ReportsViewSet(viewsets.ViewSet):
         total_courses = courses_qs.count()
 
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress(learners_qs, accessible_module_ids, include_history=user.role == User.Role.LEARNER)
 
         # Enrollments & status counts
         total_enrollments = 0
@@ -6345,6 +6360,16 @@ class ReportsViewSet(viewsets.ViewSet):
                 ar_list = []
 
                 for m in all_mods:
+                    bd = self._bd_progress.get((learner.id, m.id))
+                    if bd:
+                        assessment, progress = bd.report_rows(m)
+                        ar_list.append(assessment)
+                        modules_prog_list.append(progress)
+                        if bd.completed:
+                            comp_count += 1
+                        else:
+                            in_prog_count += 1
+                        continue
                     req_q = ModuleQuestion.objects.filter(module=m, is_active=True, is_required=True)
                     tot_q = req_q.count()
                     answered_q = ModuleQuestionResponse.objects.filter(question__in=req_q, learner=learner).count()
@@ -6439,7 +6464,7 @@ class ReportsViewSet(viewsets.ViewSet):
                         "status": mod_status,
                     })
 
-                progress_pct = round((comp_count / total_req_modules) * 100.0, 1)
+                progress_pct = pct
                 if comp_count == total_req_modules:
                     enr_status = "COMPLETED"
                 elif comp_count > 0 or in_prog_count > 0:
@@ -6475,7 +6500,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 })
 
         overall_completion_pct = (
-            round(total_pct_sum / total_enrollments, 1)
+            round(total_pct_sum / total_enrollments, 2)
             if total_enrollments > 0
             else 0.0
         )
@@ -6545,6 +6570,7 @@ class ReportsViewSet(viewsets.ViewSet):
         inspect_learner_id = request.query_params.get("inspect_learner")
 
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress(learners_qs, accessible_module_ids)
         learner_allowed_mod_ids = {}
         for lnr in learners_qs:
             learner_allowed_mod_ids[lnr.id] = set(
@@ -6718,6 +6744,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 accessible_modules_qs = Module.objects.none()
 
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress(learners_qs, accessible_module_ids)
 
         # Map each course_id -> {learner_id: (learner, [scoped_modules])}
         # and each independent level_id -> {learner_id: (learner, [scoped_modules])}
@@ -6770,7 +6797,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 else:
                     not_started_count += 1
 
-            avg_pct = round(pct_sum / assigned_count, 1) if assigned_count > 0 else 0.0
+            avg_pct = round(pct_sum / assigned_count, 2) if assigned_count > 0 else 0.0
             if len(single_levels) == 1:
                 c_lvl_id, c_lvl_name = next(iter(single_levels))
             else:
@@ -6820,7 +6847,7 @@ class ReportsViewSet(viewsets.ViewSet):
                     else:
                         not_started_count += 1
 
-                avg_pct = round(pct_sum / assigned_count, 1) if assigned_count > 0 else 0.0
+                avg_pct = round(pct_sum / assigned_count, 2) if assigned_count > 0 else 0.0
 
                 items.append({
                     "course_id": None,
@@ -6861,12 +6888,12 @@ class ReportsViewSet(viewsets.ViewSet):
         ).order_by("attempt_number", "completed_at", "started_at", "id")
 
         latest_map = {}
+        bd_ids = get_bd_desk_module_ids(accessible_module_ids)
         for att in all_attempts:
             lid = att.learner_id
             mid = att.module_id
             tot = float(att.total_possible) if att.total_possible is not None else 5.0
-            mod_pass_ratio = get_module_passing_ratio(mid)
-            passing_score = get_minimum_passing_score(int(tot), passing_ratio=mod_pass_ratio)
+            mod_pass_ratio = get_module_passing_ratio(mid, bd_ids)
             sc = att.score
             is_pass = is_assessment_passed(sc, int(tot), passing_ratio=mod_pass_ratio, graded_result=att.external_passed)
             pct = round((sc / tot * 100.0), 1) if (sc is not None and tot > 0) else None
@@ -6883,6 +6910,14 @@ class ReportsViewSet(viewsets.ViewSet):
                 "date": dt,
             }
 
+        # Replace the mirrored final in the same learner/module slot.
+        for pair, bd in self._bd_progress.items():
+            latest = bd.latest
+            latest_map[pair] = {
+                "score": latest.score, "total_possible": latest.total,
+                "percentage": round(100 * latest.score / latest.total, 1),
+                "is_pass": latest.passed, "date": latest.completed_at,
+            }
         return latest_map
 
     @action(detail=False, methods=["get"], url_path="summary-kpis")
@@ -6908,6 +6943,7 @@ class ReportsViewSet(viewsets.ViewSet):
 
         total_learners = learners_qs.count()
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress(learners_qs, accessible_module_ids)
 
         # Bulk fetch latest attempts for all scoped learners and modules
         latest_attempts_map = self._get_latest_assessment_attempts_for_scope(learners_qs, accessible_module_ids)
@@ -6919,6 +6955,7 @@ class ReportsViewSet(viewsets.ViewSet):
         total_pct_sum = 0.0
 
         # Learner-level accounting: learner_id -> {completed: int, in_progress: int, not_started: int, has_low_progress_in_progress: bool, has_failed_latest_assessment: bool}
+        assigned_scores = []
         learner_metrics = {}
         course_distribution = defaultdict(lambda: {"name": "", "total": 0, "completed": 0, "in_progress": 0, "not_started": 0, "pct_sum": 0.0})
 
@@ -6935,9 +6972,12 @@ class ReportsViewSet(viewsets.ViewSet):
             })
 
             # Check if any latest attempt by this learner across all modules failed
-            for mid in accessible_module_ids:
-                att_info = latest_attempts_map.get((learner.id, mid))
-                if att_info and not att_info["is_pass"]:
+            for module in l_mods:
+                att_info = latest_attempts_map.get((learner.id, module.id))
+                if not att_info:
+                    continue
+                assigned_scores.append(att_info)
+                if not att_info["is_pass"]:
                     l_entry["has_failed_latest_assessment"] = True
 
             for enr in enrollments:
@@ -6996,7 +7036,7 @@ class ReportsViewSet(viewsets.ViewSet):
 
         # Aggregate Latest Assessment Score & Pass Rate across unique (learner, module)
         scored_latest_attempts = [
-            info for info in latest_attempts_map.values()
+            info for info in assigned_scores
             if info["score"] is not None and info["total_possible"] > 0
         ]
         total_unique_assessments = len(scored_latest_attempts)
@@ -7012,7 +7052,7 @@ class ReportsViewSet(viewsets.ViewSet):
             avg_score_pct = None
             pass_rate_pct = None
 
-        avg_course_progress = round(total_pct_sum / total_enrollments, 1) if total_enrollments > 0 else 0.0
+        avg_course_progress = round(total_pct_sum / total_enrollments, 2) if total_enrollments > 0 else 0.0
 
         courses_summary_list = []
         for c_key, c_data in course_distribution.items():
@@ -7024,7 +7064,7 @@ class ReportsViewSet(viewsets.ViewSet):
                 "completed": c_data["completed"],
                 "in_progress": c_data["in_progress"],
                 "not_started": c_data["not_started"],
-                "average_progress": round(c_data["pct_sum"] / tot, 1) if tot > 0 else 0.0,
+                "average_progress": round(c_data["pct_sum"] / tot, 2) if tot > 0 else 0.0,
             })
 
         return Response({
@@ -7121,6 +7161,7 @@ class ReportsViewSet(viewsets.ViewSet):
 
         learners_qs = learners_qs.distinct()
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress(learners_qs, accessible_module_ids)
 
         # 1. Bulk-fetch trainer/group information (Eliminates N+1)
         learner_groups_map = defaultdict(list)
@@ -7150,18 +7191,12 @@ class ReportsViewSet(viewsets.ViewSet):
         # 2. Bulk-fetch latest assessment attempts for all scoped learners and modules (Eliminates N+1)
         latest_attempts_map = self._get_latest_assessment_attempts_for_scope(learners_qs, accessible_module_ids)
 
-        # 3. Bulk-fetch last activity timestamps via database aggregation
-        last_resp_map = {
-            r["learner_id"]: r["max_sub"]
-            for r in ModuleQuestionResponse.objects.filter(learner__in=learners_qs)
-            .values("learner_id")
-            .annotate(max_sub=Max("submitted_at"))
-        }
-        last_att_map = {
-            a["learner_id"]: max(filter(None, [a["max_comp"], a["max_start"]]), default=None)
-            for a in ModuleAssessmentAttempt.objects.filter(learner__in=learners_qs)
-            .values("learner_id")
-            .annotate(max_comp=Max("completed_at"), max_start=Max("started_at"))
+        # Activity belongs to this enrollment, even if another course was taken later.
+        response_dates = {
+            (row["learner_id"], row["question__module_id"]): row["last"]
+            for row in ModuleQuestionResponse.objects.filter(
+                learner__in=learners_qs, question__module_id__in=accessible_module_ids,
+            ).values("learner_id", "question__module_id").annotate(last=Max("submitted_at"))
         }
 
         # Build enrollment rows
@@ -7170,11 +7205,6 @@ class ReportsViewSet(viewsets.ViewSet):
         for learner in learners_qs:
             learner_mods = list(self._get_scoped_learner_modules(learner, accessible_module_ids))
             enrollments = self._group_learner_modules_into_enrollments(learner_mods)
-
-            # Last activity
-            t_resp = last_resp_map.get(learner.id)
-            t_att = last_att_map.get(learner.id)
-            last_activity = max(filter(None, [t_resp, t_att]), default=None)
 
             groups = learner_groups_map.get(learner.id, [])
             trainers = sorted(list(learner_trainers_map.get(learner.id, [])))
@@ -7212,13 +7242,15 @@ class ReportsViewSet(viewsets.ViewSet):
                 if enrollment_status_filter != "ALL" and c_status != enrollment_status_filter:
                     continue
 
-                # Filter by progress_status
-                if progress_status_filter == "COMPLETED" and pct < 100.0:
+                # A failed first lesson and a pending final are both in progress.
+                if progress_status_filter != "ALL" and c_status != progress_status_filter:
                     continue
-                elif progress_status_filter == "IN_PROGRESS" and (pct <= 0.0 or pct >= 100.0):
-                    continue
-                elif progress_status_filter == "NOT_STARTED" and pct > 0.0:
-                    continue
+
+                pairs = [(learner.id, m.id) for m in all_mods]
+                activity = [response_dates.get(pair) for pair in pairs]
+                activity.extend(latest_attempts_map[pair]["date"] for pair in pairs if pair in latest_attempts_map)
+                last_activity = max(filter(None, activity), default=None)
+                bd_summaries = [self._bd_progress[pair].summary() for pair in pairs if pair in self._bd_progress]
 
                 # Aggregated Assessment Status based on LATEST attempt for each tested module
                 latest_scores = []
@@ -7267,9 +7299,9 @@ class ReportsViewSet(viewsets.ViewSet):
                     "level_id": enr_level_id,
                     "level_name": enr_level_name,
                     "groups": groups,
-                    "group_name": ", ".join(groups) if groups else "â€”",
+                    "group_name": ", ".join(groups) if groups else "Unassigned",
                     "trainers": trainers,
-                    "trainer_names": ", ".join(trainers) if trainers else "â€”",
+                    "trainer_names": ", ".join(trainers) if trainers else "Unassigned",
                     "overall_progress_percentage": pct,
                     "completed_modules": comp_count,
                     "total_required_modules": tot_req,
@@ -7277,6 +7309,7 @@ class ReportsViewSet(viewsets.ViewSet):
                     "assessment_status": ass_status,
                     "enrollment_status": c_status,
                     "last_activity": last_activity,
+                    "bd_training": bd_summaries,
                 })
 
         total_matching_rows = len(all_rows)
@@ -7323,6 +7356,7 @@ class ReportsViewSet(viewsets.ViewSet):
         level_id = request.query_params.get("level_id")
 
         accessible_module_ids = set(accessible_modules_qs.values_list("id", flat=True))
+        self._bd_progress = training_progress([learner], accessible_module_ids, include_history=True)
         learner_mods = list(self._get_scoped_learner_modules(learner, accessible_module_ids))
         enrollments = self._group_learner_modules_into_enrollments(learner_mods)
 
@@ -7347,6 +7381,16 @@ class ReportsViewSet(viewsets.ViewSet):
             ar_list = []
 
             for m in all_mods:
+                bd = self._bd_progress.get((learner.id, m.id))
+                if bd:
+                    assessment, progress = bd.report_rows(m)
+                    ar_list.append(assessment)
+                    modules_prog_list.append(progress)
+                    if bd.completed:
+                        comp_count += 1
+                    else:
+                        in_prog_count += 1
+                    continue
                 req_q = ModuleQuestion.objects.filter(module=m, is_active=True, is_required=True)
                 tot_q = req_q.count()
                 answered_q = ModuleQuestionResponse.objects.filter(question__in=req_q, learner=learner).count()
@@ -7451,7 +7495,7 @@ class ReportsViewSet(viewsets.ViewSet):
                     "status": mod_status,
                 })
 
-            progress_pct = round((comp_count / total_req_modules) * 100.0, 1)
+            progress_pct = pct
             course_obj = enr["course"]
             level_obj = enr["level"]
             enr_level_id = level_obj.id if level_obj else None

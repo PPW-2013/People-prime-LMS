@@ -432,6 +432,66 @@ class BDDeskPhase2IntegrationTests(APITestCase):
         self.client.force_authenticate(user=self.trainer)
         self.assertEqual(self.client.get("/api/reports/bd-desk-attempts/").data["count"], 0)
 
+    def test_preserved_legacy_final_does_not_invent_lesson_passes(self):
+        from core.models import BDDeskAttempt
+        BDDeskAttempt.objects.create(
+            learner=self.learner, module=self.bd_module, assessment_id="legacy-final",
+            attempt_id="phase2-1", trace_id="phase2-1", score=8, total=10, passed=True,
+        )
+        self.client.force_authenticate(user=self.learner)
+        entry = self.client.get("/api/reports/overview/").data["learners_progress"][0]
+        self.assertEqual(entry["completed_modules"], 1)
+        result = entry["assessment_results"][0]
+        self.assertEqual(result["bd_training"]["lessons_passed"], 0)
+        self.assertEqual(result["history"][0]["assessment"], "Earlier final (legacy grading)")
+
+    def test_lesson_activity_across_general_reports(self):
+        TrainingAssignment.objects.filter(module=self.regular_module).update(is_active=False)
+        token = self.launch()
+        self.client.force_authenticate(user=self.admin)
+        table = "/api/reports/learner-enrollments-table/"
+        summary = "/api/reports/summary-kpis/"
+        self.assertEqual(self.client.get(table).data["results"][0]["enrollment_status"], "NOT_STARTED")
+        self.client.logout()
+        self.assertEqual(self._post_webhook(envelope(token, "retry", score=1)).status_code, 201)
+        self.client.force_authenticate(user=self.admin)
+        row = self.client.get(table + "?progress_status=IN_PROGRESS").data["results"][0]
+        self.assertEqual((row["assessment_status"], row["overall_progress_percentage"]), ("FAIL", 0))
+        self.client.logout()
+        self.assertEqual(self._post_webhook(envelope(token, "pass", score=4)).status_code, 201)
+        detail = f"/api/reports/learner-detail/?learner_id={self.learner.pk}"
+        for actor in (self.admin, self.trainer, self.learner):
+            self.client.force_authenticate(user=actor)
+            kpi = self.client.get(summary).data
+            self.assertEqual(kpi["active_learners"], 1)
+            self.assertEqual(kpi["average_assessment_score_pct"], 80)
+            self.assertEqual(kpi["average_course_progress"], 8.33)
+            self.assertEqual(kpi["assessment_stats"]["passed"], 1)
+            overview = self.client.get("/api/reports/overview/").data["learners_progress"][0]
+            self.assertEqual(overview["overall_progress_percentage"], 8.33)
+            self.assertEqual(overview["completed_modules"], 0)
+            self.assertEqual(overview["modules_progress"][0]["status"], "IN PROGRESS")
+            row = self.client.get(table + "?assessment_status=PASS").data["results"][0]
+            self.assertEqual(row["bd_training"][0]["next_step"], "Lesson 2")
+            self.assertEqual(row["overall_progress_percentage"], 8.33)
+            self.assertIsNotNone(row["last_activity"])
+            entry = self.client.get(detail).data["enrollments"][0]
+            result = entry["assessment_results"][0]
+            self.assertEqual((result["attempts_count"], result["best_score"]), (2, 4))
+            self.assertEqual([a["score"] for a in result["history"]], [1, 4])
+            course = self.client.get("/api/reports/course-progress/").data
+            self.assertEqual(course[0]["average_completion_percentage"], 8.33)
+        self.client.force_authenticate(user=self.unassigned_learner)
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.assertEqual(self.client.get(summary).data["assessment_stats"]["passed"], 0)
+        TrainerGroupAssignment.objects.update(is_active=False)
+        self.client.force_authenticate(user=self.trainer)
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.assertEqual(self.client.get(table).data["total_count"], 0)
+        TrainingAssignment.objects.update(is_active=False)
+        self.client.force_authenticate(user=self.admin)
+        self.assertIsNone(self.client.get(summary).data["average_assessment_score_pct"])
+
     def test_final_requires_all_lessons_and_mandatory_questions(self):
         from core.models import ModuleAssessmentAttempt
         from core.bd_desk_attempts import LESSONS
@@ -440,6 +500,7 @@ class BDDeskPhase2IntegrationTests(APITestCase):
         self.assertEqual(self._post_webhook(final).status_code, 409)
         for key in LESSONS:
             self.assertEqual(self._post_webhook(envelope(token, key, key)).status_code, 201)
+        TrainingAssignment.objects.filter(module=self.regular_module).update(is_active=False)
         failed = self._post_webhook(final)
         self.assertFalse(failed.data["payload"]["passed"])
         self.assertFalse(ModuleAssessmentAttempt.objects.get().external_passed)
@@ -449,12 +510,24 @@ class BDDeskPhase2IntegrationTests(APITestCase):
             self.assertEqual(report.status_code, 200)
             scores = [row for entry in report.data["enrollments"] for row in entry["assessment_results"]
                       if row["module_id"] == self.bd_module.pk]
+            self.assertEqual(scores[0]["bd_training"]["next_step"], "Final assessment pending")
+            self.assertEqual(report.data["enrollments"][0]["enrollment_status"], "IN_PROGRESS")
+            self.assertEqual(report.data["enrollments"][0]["completed_modules"], 0)
             self.assertEqual([(r["result"], r["score"]) for r in scores], [("FAIL", 9.0)])
         self.client.logout()
         passed = self._post_webhook(envelope(token, "final-b", "final", 8, True))
         self.assertTrue(passed.data["payload"]["passed"])
         self.assertTrue(ModuleAssessmentAttempt.objects.get().external_passed)
         self.assertEqual(len(passed.data["payload"]["passed_assessments"]), 13)
+        self.client.force_authenticate(user=self.admin)
+        kpi = self.client.get("/api/reports/summary-kpis/").data
+        self.assertEqual(kpi["completed_enrollments"], 1)
+        self.assertEqual(kpi["assessment_stats"]["unique_assessed_modules"], 1)
+        self.assertEqual(kpi["average_assessment_score_pct"], 80)
+        entry = self.client.get(f"/api/reports/learner-detail/?learner_id={self.learner.pk}").data["enrollments"][0]
+        self.assertEqual(entry["completed_modules"], 1)
+        result = entry["assessment_results"][0]
+        self.assertEqual((result["attempts_count"], result["score"], result["best_score"]), (14, 8, 9))
 
     def test_webhook_authentication_assignment_and_local_grading(self):
         import time
