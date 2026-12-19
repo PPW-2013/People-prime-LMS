@@ -564,6 +564,302 @@ class BDDeskPhase2IntegrationTests(APITestCase):
                 self.assertEqual(result.data["schema_version"], "2")
 
 
+@override_settings(
+    MEDIA_ROOT=TEMP_MEDIA_ROOT,
+    BD_DESK_LAUNCH_SIGNING_KEY="test-lms-only-launch-signing-key-32bytes!",
+    BD_DESK_WEBHOOK_SECRET="test-shared-webhook-hmac-secret-32bytes!",
+    BD_DESK_LAUNCH_TOKEN_TTL_SECONDS=28800,
+    BD_DESK_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS=300,
+)
+class TrainerAdminLearnerBDDeskDashboardTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="admin_bddash",
+            email="admin_bddash@people-prime.com",
+            password="Password123!",
+            role=User.Role.ADMIN,
+        )
+        self.trainer = User.objects.create_user(
+            username="trainer_bddash",
+            email="trainer_bddash@people-prime.com",
+            password="Password123!",
+            role=User.Role.TRAINER,
+        )
+        self.learner = User.objects.create_user(
+            username="learner_bddash",
+            email="learner_bddash@people-prime.com",
+            password="Password123!",
+            role=User.Role.LEARNER,
+        )
+        self.group = LearnerGroup.objects.create(name="BD Dash Cohort", code="BD_DASH_COHORT")
+        GroupMembership.objects.create(group=self.group, learner=self.learner, is_active=True)
+        TrainerGroupAssignment.objects.create(group=self.group, trainer=self.trainer, is_active=True)
+
+        self.level = CourseLevel.objects.create(course=None, name="BD Dash Level", order=93)
+        self.bd_module = Module.objects.create(
+            course=None, level=self.level, name="BD Desk Dash Module", order=1, status=PublicationStatus.PUBLISHED
+        )
+        self.regular_module = Module.objects.create(
+            course=None, level=self.level, name="Regular Dash Module", order=2, status=PublicationStatus.PUBLISHED
+        )
+        self.ext_tf = TrainingFile.objects.create(
+            file=None,
+            external_url=BD_DESK_URL,
+            filename="BD Desk Training",
+            file_type="EXTERNAL_URL",
+            file_size=0,
+            checksum="",
+            uploaded_by=self.admin,
+        )
+        TrainingFileMapping.objects.create(training_file=self.ext_tf, module=self.bd_module)
+        TrainingAssignment.objects.create(
+            module=self.bd_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+        TrainingAssignment.objects.create(
+            module=self.regular_module, learner_group=self.group, assigned_by=self.admin, is_active=True
+        )
+
+    def _post_webhook(self, payload_dict, secret="test-shared-webhook-hmac-secret-32bytes!", ts=None, path="assessment-results"):
+        import hashlib
+        import hmac
+        import json
+        import time
+
+        raw = json.dumps(payload_dict).encode("utf-8")
+        ts_val = int(time.time()) if ts is None else int(ts)
+        sig = hmac.new(secret.encode("utf-8"), f"{ts_val}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+        return self.client.post(
+            f"/api/integrations/bd-desk/{path}/",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_BD_DESK_TIMESTAMP=str(ts_val),
+            HTTP_X_BD_DESK_SIGNATURE=sig,
+        )
+
+    def launch(self):
+        from core.bd_desk_integration import next_launch_sequence, sign_launch_token
+        seq = next_launch_sequence(self.learner, self.bd_module)
+        return sign_launch_token(self.learner.pk, self.bd_module.pk, seq)[0]
+
+    def test_dashboard_endpoints_reflect_bd_desk_progress_lifecycle(self):
+        from core.bd_desk_attempts import LESSONS
+
+        # Isolate BD Desk module assignment for exact 1-module percentage checks
+        TrainingAssignment.objects.filter(module=self.regular_module).update(is_active=False)
+        token = self.launch()
+
+        # 1. Failed Lesson 1 attempt -> IN_PROGRESS, 0% passed lesson progress, 0 completed
+        self.assertEqual(self._post_webhook(envelope(token, "dash-l1-fail", "lesson-01", score=3)).status_code, 201)
+
+        self.client.force_authenticate(user=self.admin)
+        admin_ov = self.client.get("/api/admin/reports/overview/").data
+        self.assertEqual(admin_ov["in_progress_learners_count"], 1)
+        self.assertEqual(admin_ov["system_wide_completion_rate"], 0.0)
+        admin_ip = self.client.get("/api/admin/reports/in-progress-learners/").data
+        self.assertEqual(admin_ip["total_in_progress_learners"], 1)
+        self.assertEqual(admin_ip["items"][0]["completion_percentage"], 0.0)
+
+        self.client.force_authenticate(user=self.trainer)
+        trainer_row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(trainer_row["completed_modules"], 0)
+        self.assertEqual(trainer_row["in_progress_modules"], 1)
+        self.assertEqual(trainer_row["completion_percentage"], 0.0)
+
+        self.client.force_authenticate(user=self.learner)
+        learner_st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.bd_module.id}"
+        ).data
+        self.assertFalse(learner_st["is_module_completed"])
+        self.assertEqual(learner_st["result"], "IN_PROGRESS")
+        self.assertEqual(learner_st["bd_training"]["lesson_percentage"], 0.0)
+        self.assertEqual(learner_st["bd_training"]["lessons_passed"], 0)
+
+        # 2. Passed Lesson 1 attempt -> 8.33% progress, IN_PROGRESS, 0 completed
+        self.client.logout()
+        self.assertEqual(self._post_webhook(envelope(token, "dash-l1-pass", "lesson-01", score=4)).status_code, 201)
+
+        self.client.force_authenticate(user=self.admin)
+        admin_ov = self.client.get("/api/admin/reports/overview/").data
+        self.assertEqual(admin_ov["in_progress_learners_count"], 1)
+        self.assertEqual(admin_ov["system_wide_completion_rate"], 8.33)
+        admin_ip = self.client.get("/api/admin/reports/in-progress-learners/").data
+        self.assertEqual(admin_ip["items"][0]["completion_percentage"], 8.33)
+
+        self.client.force_authenticate(user=self.trainer)
+        trainer_row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(trainer_row["completed_modules"], 0)
+        self.assertEqual(trainer_row["in_progress_modules"], 1)
+        self.assertEqual(trainer_row["completion_percentage"], 8.33)
+        self.assertEqual(trainer_row["bd_training"][0]["lessons_passed"], 1)
+        trainer_detail = self.client.get(f"/api/trainer/learners/{self.learner.id}/progress/").data
+        self.assertEqual(trainer_detail["progress"]["completion_percentage"], 8.33)
+        self.assertEqual(trainer_detail["progress"]["completed_modules"], 0)
+        self.assertEqual(trainer_detail["progress"]["in_progress_modules"], 1)
+        self.assertTrue(trainer_detail["modules"][0]["is_in_progress"])
+        self.assertEqual(trainer_detail["modules"][0]["bd_training"]["lesson_percentage"], 8.33)
+
+        self.client.force_authenticate(user=self.learner)
+        learner_st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.bd_module.id}"
+        ).data
+        self.assertFalse(learner_st["is_module_completed"])
+        self.assertEqual(learner_st["result"], "IN_PROGRESS")
+        self.assertEqual(learner_st["bd_training"]["lessons_passed"], 1)
+        self.assertEqual(learner_st["bd_training"]["lesson_percentage"], 8.33)
+
+        # 3. All 12 lessons passed, final assessment failed -> 100% lesson progress, still NOT completed
+        self.client.logout()
+        for key in LESSONS[1:]:
+            self.assertEqual(self._post_webhook(envelope(token, f"dash-{key}", key, score=4)).status_code, 201)
+        self.assertEqual(
+            self._post_webhook(envelope(token, "dash-final-fail", "final", score=9, mandatory=False)).status_code,
+            201,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        admin_ov = self.client.get("/api/admin/reports/overview/").data
+        self.assertEqual(admin_ov["in_progress_learners_count"], 1)
+        self.assertEqual(admin_ov["system_wide_completion_rate"], 100.0)
+
+        self.client.force_authenticate(user=self.trainer)
+        trainer_row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(trainer_row["completed_modules"], 0)
+        self.assertEqual(trainer_row["in_progress_modules"], 1)
+        self.assertEqual(trainer_row["completion_percentage"], 100.0)
+
+        self.client.force_authenticate(user=self.learner)
+        learner_st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.bd_module.id}"
+        ).data
+        self.assertFalse(learner_st["is_module_completed"])
+        self.assertEqual(learner_st["result"], "IN_PROGRESS")
+        self.assertEqual(learner_st["bd_training"]["lesson_percentage"], 100.0)
+
+        # 4. Final assessment passed -> COMPLETED, completed_modules = 1, in_progress = 0
+        self.client.logout()
+        self.assertEqual(
+            self._post_webhook(envelope(token, "dash-final-pass", "final", score=8, mandatory=True)).status_code,
+            201,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        admin_ov = self.client.get("/api/admin/reports/overview/").data
+        self.assertEqual(admin_ov["in_progress_learners_count"], 0)
+        self.assertEqual(admin_ov["system_wide_completion_rate"], 100.0)
+
+        self.client.force_authenticate(user=self.trainer)
+        trainer_row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(trainer_row["completed_modules"], 1)
+        self.assertEqual(trainer_row["in_progress_modules"], 0)
+        self.assertEqual(trainer_row["completion_percentage"], 100.0)
+
+        self.client.force_authenticate(user=self.learner)
+        learner_st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.bd_module.id}"
+        ).data
+        self.assertTrue(learner_st["is_module_completed"])
+        self.assertEqual(learner_st["result"], "PASS")
+
+    def test_regular_lms_module_50_percent_threshold_unchanged_in_dashboards(self):
+        from core.models import ModuleAssessmentAttempt, ModuleQuestion
+
+        # Isolate regular module with 4 MCQ questions (50% pass threshold = 2/4)
+        TrainingAssignment.objects.filter(module=self.bd_module).update(is_active=False)
+        for i in range(4):
+            ModuleQuestion.objects.create(
+                module=self.regular_module,
+                question_text=f"Regular Q{i + 1}",
+                question_type="MULTIPLE_CHOICE",
+                is_active=True,
+                is_required=True,
+                order=i + 1,
+            )
+
+        # 0 attempts -> Learner Reports overview returns clean Unicode em dash ("\u2014")
+        self.client.force_authenticate(user=self.learner)
+        ov_no_att = self.client.get("/api/reports/overview/").data["learners_progress"][0]
+        self.assertEqual(ov_no_att["assessment_results"][0]["score_display"], "\u2014")
+        self.assertEqual(ov_no_att["assessment_results"][0]["result"], "NOT STARTED")
+
+        # 1/4 (25%) -> FAIL, not completed
+        att = ModuleAssessmentAttempt.objects.create(
+            module=self.regular_module,
+            learner=self.learner,
+            attempt_number=1,
+            score=1,
+            total_possible=4,
+            percentage=25.0,
+            is_completed=True,
+        )
+        self.client.force_authenticate(user=self.trainer)
+        row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(row["completed_modules"], 0)
+        self.assertEqual(row["completion_percentage"], 0.0)
+
+        self.client.force_authenticate(user=self.learner)
+        st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.regular_module.id}"
+        ).data
+        self.assertFalse(st["is_module_completed"])
+        self.assertEqual(st["result"], "FAIL")
+        self.assertIsNone(st["bd_training"])
+
+        # 2/4 (50%) -> PASS, completed
+        att.score = 2
+        att.percentage = 50.0
+        att.save(update_fields=["score", "percentage"])
+        self.client.force_authenticate(user=self.trainer)
+        row = self.client.get("/api/trainer/learners/").data["learners"][0]
+        self.assertEqual(row["completed_modules"], 1)
+        self.assertEqual(row["completion_percentage"], 100.0)
+
+        self.client.force_authenticate(user=self.learner)
+        st = self.client.get(
+            f"/api/question-responses/module-completion-status/?module={self.regular_module.id}"
+        ).data
+        self.assertTrue(st["is_module_completed"])
+        self.assertEqual(st["result"], "PASS")
+
+    def test_dashboard_endpoints_bulk_fetch_bd_desk_attempts_without_n_plus_1(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from core.models import BDDeskAttempt
+
+        # Add two more learners in the same cohort (3 learners total) with BD Desk attempts
+        for idx in (2, 3):
+            extra = User.objects.create_user(
+                username=f"learner_bd_bulk_{idx}",
+                email=f"learner_bd_bulk_{idx}@people-prime.com",
+                password="Password123!",
+                role=User.Role.LEARNER,
+            )
+            GroupMembership.objects.create(group=self.group, learner=extra, is_active=True)
+            BDDeskAttempt.objects.create(
+                learner=extra, module=self.bd_module, assessment_id="lesson-01",
+                attempt_id=f"bulk-{idx}", trace_id=f"bulk-{idx}", score=4, total=5, passed=True,
+            )
+        BDDeskAttempt.objects.create(
+            learner=self.learner, module=self.bd_module, assessment_id="lesson-01",
+            attempt_id="bulk-1", trace_id="bulk-1", score=4, total=5, passed=True,
+        )
+
+        self.client.force_authenticate(user=self.trainer)
+        with CaptureQueriesContext(connection) as trainer_ctx:
+            res_trainer = self.client.get("/api/trainer/learners/")
+        self.assertEqual(res_trainer.status_code, 200)
+        self.assertEqual(len(res_trainer.data["learners"]), 3)
+        trainer_bd_queries = [q["sql"] for q in trainer_ctx if "bddeskattempt" in q["sql"].lower()]
+        self.assertEqual(len(trainer_bd_queries), 1)
+
+        self.client.force_authenticate(user=self.admin)
+        with CaptureQueriesContext(connection) as admin_ctx:
+            res_admin = self.client.get("/api/admin/reports/overview/")
+        self.assertEqual(res_admin.status_code, 200)
+        self.assertEqual(res_admin.data["in_progress_learners_count"], 3)
+        admin_bd_queries = [q["sql"] for q in admin_ctx if "bddeskattempt" in q["sql"].lower()]
+        self.assertEqual(len(admin_bd_queries), 1)
+
+
 from django.test import TransactionTestCase
 
 

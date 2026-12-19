@@ -231,14 +231,21 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
   let notStartedLearners = 0;
   let totalAssignedModulesSum = 0;
   let completedModulesSum = 0;
+  let weightedProgressSum = 0;
 
   learners.forEach((l) => {
-    totalAssignedModulesSum += (l.total_assigned_modules || 0);
-    completedModulesSum += (l.completed_modules || 0);
+    const assigned = l.total_assigned_modules || 0;
+    const completed = l.completed_modules || 0;
+    const inProgress = l.in_progress_modules || 0;
+    const pct = l.completion_percentage || 0;
 
-    if ((l.total_assigned_modules || 0) > 0 && l.completed_modules === l.total_assigned_modules) {
+    totalAssignedModulesSum += assigned;
+    completedModulesSum += completed;
+    weightedProgressSum += (pct / 100) * assigned;
+
+    if (assigned > 0 && completed === assigned) {
       fullyCompletedLearners += 1;
-    } else if ((l.completed_modules || 0) > 0) {
+    } else if (completed > 0 || inProgress > 0 || pct > 0) {
       inProgressLearners += 1;
     } else {
       notStartedLearners += 1;
@@ -246,11 +253,11 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
   });
 
   const averageCohortCompletion = totalAssignedModulesSum > 0
-    ? roundPercentage((completedModulesSum / totalAssignedModulesSum) * 100)
+    ? roundPercentage((weightedProgressSum / totalAssignedModulesSum) * 100)
     : 0;
 
   function roundPercentage(num) {
-    return Math.round(num * 10) / 10;
+    return Math.round(num * 100) / 100;
   }
 
   return (
@@ -375,7 +382,7 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Learner ID</th>
+                  <th>S.No</th>
                   <th>Name / Username</th>
                   <th>Assigned Groups</th>
                   <th>Modules Progress</th>
@@ -384,9 +391,11 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
                 </tr>
               </thead>
               <tbody>
-                {learners.slice(0, 10).map((l) => (
+                {learners.slice(0, 10).map((l, index) => {
+                  const bdSummary = Array.isArray(l.bd_training) && l.bd_training.length > 0 ? l.bd_training[0] : null;
+                  return (
                   <tr key={l.learner_id}>
-                    <td><code>#{l.learner_id}</code></td>
+                    <td>{index + 1}</td>
                     <td>
                       <strong>{l.learner_name}</strong>
                       <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>{l.learner_username}</div>
@@ -403,7 +412,12 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
                       )}
                     </td>
                     <td>
-                      {l.completed_modules} / {l.total_assigned_modules} Completed
+                      <div>{l.completed_modules} / {l.total_assigned_modules} Completed</div>
+                      {bdSummary && (
+                        <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                          {bdSummary.lessons_passed}/{bdSummary.lesson_count} lessons
+                        </div>
+                      )}
                     </td>
                     <td>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -432,7 +446,8 @@ export default function TrainerOverviewTab({ onNavigateToLearners, onSelectLearn
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

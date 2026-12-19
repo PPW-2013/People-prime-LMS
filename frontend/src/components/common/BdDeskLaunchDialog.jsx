@@ -1,21 +1,53 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { apiClient } from "../../services/api";
 import { APPROVED_BD_DESK_URL } from "./ExternalTrainingViewer";
+
+function isApprovedSignedLaunchUrl(candidateUrl) {
+  try {
+    const approved = new URL(APPROVED_BD_DESK_URL);
+    const parsed = new URL(candidateUrl);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.origin === approved.origin &&
+      parsed.hostname === approved.hostname &&
+      parsed.port === approved.port &&
+      parsed.pathname === approved.pathname &&
+      Boolean(parsed.searchParams.get("launch_token"))
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * BdDeskLaunchDialog
  *
  * Centered modal for launching the approved BD Desk external training URL
  * in a new browser tab across Admin, Trainer, and Learner portals.
- * Displays strictly the four approved text elements, traps keyboard focus,
- * restores focus to the triggering element on close, and calls window.open()
- * synchronously inside the click handler with noopener,noreferrer.
+ * Displays the approved prompt elements, traps keyboard focus, restores focus
+ * on close, and opens the new tab synchronously inside the click handler to
+ * avoid popup blockers. When moduleId is provided (assigned Learner portal),
+ * requests an LMS-signed launch URL from POST /api/modules/{moduleId}/bd-desk-launch/
+ * and navigates the opened tab to the signed URL.
  */
-export default function BdDeskLaunchDialog({ open, url, onClose }) {
+export default function BdDeskLaunchDialog({ open, url, moduleId = null, onClose }) {
   const normalizedUrl = (url || "").trim();
   const isApproved = normalizedUrl === APPROVED_BD_DESK_URL;
   const closeBtnRef = useRef(null);
   const openBtnRef = useRef(null);
   const previousFocusRef = useRef(null);
+  const launchingRef = useRef(false);
+
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState(null);
+
+  const handleClose = () => {
+    if (launchingRef.current) return;
+    setLaunchError(null);
+    if (onClose) {
+      onClose();
+    }
+  };
 
   useEffect(() => {
     if (!open || !isApproved) return undefined;
@@ -26,9 +58,12 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
     }
 
     const handleKeyDown = (e) => {
-      if (e.key === "Escape" && onClose) {
+      if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (!launchingRef.current) {
+          setLaunchError(null);
+          if (onClose) onClose();
+        }
         return;
       }
       if (e.key === "Tab") {
@@ -57,10 +92,53 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
 
   if (!open || !isApproved) return null;
 
-  const handleOpenNewTab = () => {
-    window.open(APPROVED_BD_DESK_URL, "_blank", "noopener,noreferrer");
-    if (onClose) {
-      onClose();
+  const handleOpenNewTab = async () => {
+    if (launchingRef.current) return;
+    setLaunchError(null);
+
+    if (!moduleId) {
+      window.open(APPROVED_BD_DESK_URL, "_blank", "noopener,noreferrer");
+      handleClose();
+      return;
+    }
+
+    // Open blank tab synchronously inside the click handler to avoid popup blockers
+    const popup = window.open("", "_blank");
+    if (!popup) {
+      setLaunchError("Your browser blocked the new tab. Please allow popups for this site and try again.");
+      return;
+    }
+    popup.opener = null;
+
+    launchingRef.current = true;
+    setLaunching(true);
+    try {
+      const res = await apiClient(`/modules/${moduleId}/bd-desk-launch/`, {
+        method: "POST",
+      });
+      const targetUrl = (res?.launch_url || "").trim();
+      if (!isApprovedSignedLaunchUrl(targetUrl)) {
+        if (!popup.closed) popup.close();
+        setLaunchError("Received an unapproved launch URL from the server.");
+        return;
+      }
+      if (popup.closed) {
+        setLaunchError("The new tab was closed before training finished loading. Please try again.");
+        return;
+      }
+      popup.location.replace(targetUrl);
+      launchingRef.current = false;
+      setLaunching(false);
+      setLaunchError(null);
+      if (onClose) {
+        onClose();
+      }
+    } catch (err) {
+      if (!popup.closed) popup.close();
+      setLaunchError(err?.message || "Unable to start BD Desk training session. Please try again.");
+    } finally {
+      launchingRef.current = false;
+      setLaunching(false);
     }
   };
 
@@ -70,8 +148,8 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
       aria-modal="true"
       aria-labelledby="bd-desk-launch-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget && onClose) {
-          onClose();
+        if (e.target === e.currentTarget) {
+          handleClose();
         }
       }}
       style={{
@@ -103,7 +181,8 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
           ref={closeBtnRef}
           type="button"
           aria-label="Close"
-          onClick={onClose}
+          onClick={handleClose}
+          disabled={launching}
           style={{
             position: "absolute",
             top: "10px",
@@ -113,7 +192,7 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
             fontSize: "20px",
             lineHeight: 1,
             color: "var(--text-secondary, #64748b)",
-            cursor: "pointer",
+            cursor: launching ? "not-allowed" : "pointer",
             padding: "4px 6px",
           }}
         >
@@ -153,18 +232,34 @@ export default function BdDeskLaunchDialog({ open, url, onClose }) {
           Click below
         </p>
 
+        {launchError && (
+          <div
+            className="alert alert-error"
+            role="alert"
+            style={{
+              marginBottom: "16px",
+              fontSize: "12px",
+              padding: "8px 12px",
+              textAlign: "left",
+            }}
+          >
+            {launchError}
+          </div>
+        )}
+
         <button
           ref={openBtnRef}
           type="button"
           className="btn btn-primary"
           onClick={handleOpenNewTab}
+          disabled={launching}
           style={{
             fontSize: "14px",
             fontWeight: "600",
             padding: "10px 22px",
           }}
         >
-          Open in a new tab
+          {launching ? "Opening..." : "Open in a new tab"}
         </button>
       </div>
     </div>
