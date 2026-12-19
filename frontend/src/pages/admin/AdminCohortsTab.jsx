@@ -122,8 +122,10 @@ export default function AdminCohortsTab() {
 
   const [showAddTrainer, setShowAddTrainer] = useState(false);
   const [trainerGroupId, setTrainerGroupId] = useState("");
+  const [trainerCourseLevelId, setTrainerCourseLevelId] = useState("");
   const [trainerUserId, setTrainerUserId] = useState("");
   const [trainerAssignError, setTrainerAssignError] = useState(null);
+  const [trainerAssignInfo, setTrainerAssignInfo] = useState(null);
 
   // Create Training Assignment Modal state
   const [showCreateTrainingModal, setShowCreateTrainingModal] = useState(false);
@@ -586,10 +588,103 @@ export default function AdminCohortsTab() {
   const handleAddTrainerAssignment = async (e) => {
     e.preventDefault();
     setTrainerAssignError(null);
-    if (!trainerGroupId || !trainerUserId) {
-      setTrainerAssignError("Please select a group and a trainer.");
+    setTrainerAssignInfo(null);
+    if (!trainerUserId) {
+      setTrainerAssignError("Please select a trainer.");
       return;
     }
+    if (!trainerGroupId && !trainerCourseLevelId) {
+      setTrainerAssignError("Please select a course or a learner group.");
+      return;
+    }
+
+    // Direct Trainer -> Course allocation (no Learner Group)
+    if (trainerCourseLevelId && !trainerGroupId) {
+      const alreadyAllocated = trainingAssignments.some(
+        (ta) =>
+          String(ta.trainer) === String(trainerUserId) &&
+          String(ta.level) === String(trainerCourseLevelId) &&
+          !ta.learner_group &&
+          !ta.learner &&
+          !ta.candidate_type
+      );
+      if (alreadyAllocated) {
+        setTrainerAssignInfo("This course is already allocated to this trainer. No duplicate was created.");
+        return;
+      }
+
+      setSubmitting(true);
+      setSuccessMessage("");
+      try {
+        await apiClient("/training-assignments/", {
+          method: "POST",
+          body: {
+            course: null,
+            level: parseInt(trainerCourseLevelId, 10),
+            module: null,
+            learner_group: null,
+            candidate_type: null,
+            learner: null,
+            trainer: parseInt(trainerUserId, 10),
+            due_date: null,
+            is_active: true,
+          },
+        });
+        setSuccessMessage("Course allocated to trainer successfully!");
+        setTrainerUserId("");
+        setTrainerCourseLevelId("");
+        setTrainerAssignError(null);
+        setTrainerAssignInfo(null);
+        setShowAddTrainer(false);
+        await loadCohortsData();
+      } catch (err) {
+        const msg = formatAssignmentError(err, "Failed to allocate course to trainer.");
+        if (msg.toLowerCase().includes("already allocated to this trainer")) {
+          setTrainerAssignInfo("This course is already allocated to this trainer. No duplicate was created.");
+        } else {
+          setTrainerAssignError(msg);
+        }
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    // Trainer + Course + Group (preserves existing curriculum assignment with group & trainer)
+    if (trainerCourseLevelId && trainerGroupId) {
+      setSubmitting(true);
+      setSuccessMessage("");
+      try {
+        await apiClient("/training-assignments/", {
+          method: "POST",
+          body: {
+            course: null,
+            level: parseInt(trainerCourseLevelId, 10),
+            module: null,
+            learner_group: parseInt(trainerGroupId, 10),
+            candidate_type: null,
+            learner: null,
+            trainer: parseInt(trainerUserId, 10),
+            due_date: null,
+            is_active: true,
+          },
+        });
+        setSuccessMessage("Course and trainer assigned to group successfully!");
+        setTrainerUserId("");
+        setTrainerCourseLevelId("");
+        setTrainerAssignError(null);
+        setTrainerAssignInfo(null);
+        setShowAddTrainer(false);
+        await loadCohortsData();
+      } catch (err) {
+        setTrainerAssignError(formatAssignmentError(err, "Failed to assign course and trainer to group."));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    // Existing Trainer -> Group allocation
     setSubmitting(true);
     setSuccessMessage("");
     try {
@@ -604,6 +699,7 @@ export default function AdminCohortsTab() {
       setSuccessMessage("Trainer assigned to group successfully!");
       setTrainerUserId("");
       setTrainerAssignError(null);
+      setTrainerAssignInfo(null);
       setShowAddTrainer(false);
       await loadCohortsData();
     } catch (err) {
@@ -873,7 +969,12 @@ export default function AdminCohortsTab() {
                 className="btn btn-secondary"
                 onClick={() => {
                   setTrainerAssignError(null);
+                  setTrainerAssignInfo(null);
+                  setTrainerCourseLevelId("");
+                  setTrainerGroupId("");
+                  setTrainerUserId("");
                   setShowAddTrainer(true);
+                  fetchCurriculumForAssignment();
                 }}
                 style={{ padding: "6px 14px", fontSize: "13px" }}
               >
@@ -1433,6 +1534,66 @@ export default function AdminCohortsTab() {
                 </div>
               )}
             </div>
+
+              {/* Trainer Direct Course Allocations Table */}
+              {(() => {
+                const directTrainerCourses = trainingAssignments.filter(
+                  (ta) => ta.trainer && !ta.learner_group && !ta.learner && !ta.candidate_type
+                );
+                return (
+                  <div className="card" style={{ marginTop: "20px" }}>
+                    <h3 className="card-title">
+                      <span>Trainer Direct Course Allocations</span>
+                      <span className="badge badge-purple">{directTrainerCourses.length} Allocations</span>
+                    </h3>
+                    {directTrainerCourses.length === 0 ? (
+                      <p style={{ color: "var(--text-secondary)", padding: "16px", textAlign: "center" }}>
+                        No courses currently allocated directly to trainers.
+                      </p>
+                    ) : (
+                      <div className="table-container">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>S.No</th>
+                              <th>Trainer</th>
+                              <th>Course</th>
+                              <th>Assigned</th>
+                              <th>Status</th>
+                              <th>Action</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {directTrainerCourses.map((ta, idx) => (
+                              <tr key={ta.id}>
+                                <td>{idx + 1}</td>
+                                <td><strong>{ta.trainer_name || ta.trainer_username || `Trainer #${ta.trainer}`}</strong></td>
+                                <td>{ta.level_name || ta.course_name || ta.module_name || "—"}</td>
+                                <td style={{ fontSize: "12px" }}>{new Date(ta.assigned_at).toLocaleDateString()}</td>
+                                <td>
+                                  <span className={`badge ${ta.is_active ? "badge-success" : "badge-warning"}`}>
+                                    {ta.is_active ? "Active" : "Inactive"}
+                                  </span>
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={() => handleDeleteItem("training-assignments", ta.id, "trainer course allocation")}
+                                    style={{ padding: "4px 8px", fontSize: "11px", color: "var(--status-error)" }}
+                                  >
+                                    Remove
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
         )}
 
@@ -2317,7 +2478,25 @@ export default function AdminCohortsTab() {
               zIndex: 1101,
             }}
           >
-            <h3 style={{ marginTop: 0, marginBottom: "16px", fontSize: "16px" }}>Assign Trainer to Group</h3>
+            <h3 style={{ marginTop: 0, marginBottom: "16px", fontSize: "16px" }}>Assign Trainer</h3>
+            {trainerAssignInfo && (
+              <div
+                className="alert"
+                role="status"
+                style={{
+                  marginBottom: "16px",
+                  padding: "10px 14px",
+                  borderRadius: "6px",
+                  fontSize: "13px",
+                  fontWeight: 500,
+                  backgroundColor: "rgba(59, 130, 246, 0.12)",
+                  border: "1px solid rgba(59, 130, 246, 0.35)",
+                  color: "var(--text-main)",
+                }}
+              >
+                {trainerAssignInfo}
+              </div>
+            )}
             {trainerAssignError && (
               <div
                 className="alert alert-error"
@@ -2335,25 +2514,6 @@ export default function AdminCohortsTab() {
             )}
             <form onSubmit={handleAddTrainerAssignment}>
               <div className="form-group">
-                <label className="form-label" htmlFor="trnGroup">Select Group *</label>
-                <select
-                  id="trnGroup"
-                  className="form-input"
-                  value={trainerGroupId}
-                  onChange={(e) => {
-                    setTrainerGroupId(e.target.value);
-                    if (trainerAssignError) setTrainerAssignError(null);
-                  }}
-                  required
-                >
-                  <option value="">— Select Group —</option>
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>{g.name} ({g.code})</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="form-group">
                 <label className="form-label" htmlFor="trnUser">Select Trainer *</label>
                 {trainers.length > 0 ? (
                   <select
@@ -2363,6 +2523,7 @@ export default function AdminCohortsTab() {
                     onChange={(e) => {
                       setTrainerUserId(e.target.value);
                       if (trainerAssignError) setTrainerAssignError(null);
+                      if (trainerAssignInfo) setTrainerAssignInfo(null);
                     }}
                     required
                   >
@@ -2387,6 +2548,7 @@ export default function AdminCohortsTab() {
                       onChange={(e) => {
                         setTrainerUserId(e.target.value);
                         if (trainerAssignError) setTrainerAssignError(null);
+                        if (trainerAssignInfo) setTrainerAssignInfo(null);
                       }}
                       required
                     />
@@ -2397,12 +2559,57 @@ export default function AdminCohortsTab() {
                 )}
               </div>
 
+              <div className="form-group">
+                <label className="form-label" htmlFor="trnCourse">Select Course (Optional)</label>
+                <select
+                  id="trnCourse"
+                  className="form-input"
+                  value={trainerCourseLevelId}
+                  onChange={(e) => {
+                    setTrainerCourseLevelId(e.target.value);
+                    if (trainerAssignError) setTrainerAssignError(null);
+                    if (trainerAssignInfo) setTrainerAssignInfo(null);
+                  }}
+                  disabled={curriculumLoading}
+                >
+                  <option value="">— Select Course —</option>
+                  {(curriculumList.levels || []).map((lvl) => (
+                    <option key={lvl.id} value={lvl.id}>
+                      {lvl.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="trnGroup">Select Learner Group (Optional)</label>
+                <select
+                  id="trnGroup"
+                  className="form-input"
+                  value={trainerGroupId}
+                  onChange={(e) => {
+                    setTrainerGroupId(e.target.value);
+                    if (trainerAssignError) setTrainerAssignError(null);
+                    if (trainerAssignInfo) setTrainerAssignInfo(null);
+                  }}
+                >
+                  <option value="">— Select Group —</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name} ({g.code})</option>
+                  ))}
+                </select>
+                <small style={{ color: "var(--text-secondary)", fontSize: "11px", marginTop: "4px", display: "block" }}>
+                  Select a Course to allocate directly to the trainer, a Learner Group to assign the trainer to a cohort, or both.
+                </small>
+              </div>
+
               <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "20px" }}>
                 <button
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => {
                     setTrainerAssignError(null);
+                    setTrainerAssignInfo(null);
                     setShowAddTrainer(false);
                   }}
                   disabled={submitting}
@@ -2412,7 +2619,7 @@ export default function AdminCohortsTab() {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={submitting || !trainerGroupId || !trainerUserId}
+                  disabled={submitting || !trainerUserId || (!trainerCourseLevelId && !trainerGroupId)}
                 >
                   {submitting ? "Assigning..." : "Assign Trainer"}
                 </button>

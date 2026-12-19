@@ -155,16 +155,24 @@ export default function LearnerOverviewTab({ onNavigateToCourses, onSelectCourse
   const totalAssignedModules = modules.length;
 
   let completedModulesCount = 0;
+  let partialProgressUnits = 0;
+  let bdLessonSummary = null;
   modules.forEach((mod) => {
     const status = moduleProgressMap[mod.id];
     if (status && status.is_module_completed) {
       completedModulesCount += 1;
+    } else if (status?.bd_training) {
+      const lessonPct = Number(status.bd_training.lesson_percentage || 0);
+      partialProgressUnits += Math.min(1, Math.max(0, lessonPct / 100));
+      if (!bdLessonSummary) {
+        bdLessonSummary = status.bd_training;
+      }
     }
   });
 
   const pendingModulesCount = Math.max(0, totalAssignedModules - completedModulesCount);
   const overallProgressPercentage = totalAssignedModules > 0
-    ? Math.round((completedModulesCount / totalAssignedModules) * 1000) / 10
+    ? Math.round(((completedModulesCount + partialProgressUnits) / totalAssignedModules) * 10000) / 100
     : 0.0;
 
   // Helper to resolve all scoped modules belonging to a course (including hybrid modules via level)
@@ -373,6 +381,7 @@ export default function LearnerOverviewTab({ onNavigateToCourses, onSelectCourse
           </div>
           <div className="stat-footer">
             {completedModulesCount} of {totalAssignedModules} modules done
+            {bdLessonSummary ? ` • ${bdLessonSummary.lessons_passed}/${bdLessonSummary.lesson_count} lessons` : ""}
           </div>
         </div>
       </div>
@@ -590,12 +599,23 @@ export default function LearnerOverviewTab({ onNavigateToCourses, onSelectCourse
 
               const totalMods = courseModules.length;
               let completedMods = 0;
+              let partialMods = 0;
+              let courseBdTraining = null;
               courseModules.forEach((m) => {
-                if (moduleProgressMap[m.id]?.is_module_completed) {
+                const st = moduleProgressMap[m.id];
+                if (st?.is_module_completed) {
                   completedMods += 1;
+                } else if (st?.bd_training) {
+                  const lessonPct = Number(st.bd_training.lesson_percentage || 0);
+                  partialMods += Math.min(1, Math.max(0, lessonPct / 100));
+                  if (!courseBdTraining) {
+                    courseBdTraining = st.bd_training;
+                  }
                 }
               });
-              const percentage = totalMods > 0 ? Math.round((completedMods / totalMods) * 100) : 0;
+              const percentage = totalMods > 0
+                ? Math.round(((completedMods + partialMods) / totalMods) * 10000) / 100
+                : 0;
 
               // Find the module to resume:
               // 1. Prioritize a module that has been started/attempted but not yet completed
@@ -764,6 +784,14 @@ export default function LearnerOverviewTab({ onNavigateToCourses, onSelectCourse
                           {totalMods > 0 ? `${completedMods}/${totalMods} modules (${percentage}%)` : "No modules"}
                         </span>
                       </div>
+                      {courseBdTraining && (
+                        <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginBottom: "6px" }}>
+                          {courseBdTraining.lessons_passed}/{courseBdTraining.lesson_count} lessons
+                          {courseBdTraining.next_step && courseBdTraining.next_step !== "Completed"
+                            ? ` • Next: ${courseBdTraining.next_step}`
+                            : ""}
+                        </div>
+                      )}
                       <div
                         style={{
                           width: "100%",

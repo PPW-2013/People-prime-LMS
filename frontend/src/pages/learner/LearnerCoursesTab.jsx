@@ -15,7 +15,7 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
   const [learnerProgressData, setLearnerProgressData] = useState(null);
   const [selectedCourse, setSelectedCourse] = useState(initialSelectedCourse);
   const [selectedLevel, setSelectedLevel] = useState(null);
-  const [bdDeskLaunchUrl, setBdDeskLaunchUrl] = useState(null); // active level object for drill-down
+  const [bdDeskLaunchTarget, setBdDeskLaunchTarget] = useState(null); // { url, moduleId }
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -78,20 +78,78 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
     return [...filtered].sort((a, b) => (a.order || 0) - (b.order || 0));
   }, [courseLevels, selectedCourse, displayedCourses]);
 
-  // Map each module ID to its completion status (strictly 'COMPLETED' or 'NOT_COMPLETED')
-  const moduleCompletionMap = useMemo(() => {
+  // Map each module ID to its merged progress details across all matching learner enrollments
+  const moduleProgressMap = useMemo(() => {
     const map = {};
-    if (!learnerProgressData?.learners_progress) return map;
+    if (!Array.isArray(learnerProgressData?.learners_progress)) return map;
 
-    // In Learner portal, learners_progress has exactly the authenticated learner's record.
-    // In Admin Preview, match by current user id or use first record.
-    const record =
-      learnerProgressData.learners_progress.find((lp) => lp.learner_id === user?.id) ||
-      learnerProgressData.learners_progress[0];
+    const statusRank = {
+      "NOT STARTED": 0,
+      "IN PROGRESS": 1,
+      COMPLETED: 2,
+    };
 
-    if (record?.modules_progress) {
-      for (const mp of record.modules_progress) {
-        map[mp.module_id] = mp.status === "COMPLETED";
+    const toFiniteNumber = (val) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    const pickBestBdTraining = (current, incoming) => {
+      if (!current) return incoming || null;
+      if (!incoming) return current;
+      const curLessons = toFiniteNumber(current.lessons_passed);
+      const incLessons = toFiniteNumber(incoming.lessons_passed);
+      if (incLessons !== curLessons) return incLessons > curLessons ? incoming : current;
+      const curPct = toFiniteNumber(current.lesson_percentage);
+      const incPct = toFiniteNumber(incoming.lesson_percentage);
+      if (incPct !== curPct) return incPct > curPct ? incoming : current;
+      if (incoming.passed && !current.passed) return incoming;
+      return current;
+    };
+
+    const matchingRecords = learnerProgressData.learners_progress.filter(
+      (lp) => lp && lp.learner_id === user?.id
+    );
+    let records = matchingRecords;
+    if (records.length === 0 && learnerProgressData.learners_progress.length > 0) {
+      const fallbackRecord = learnerProgressData.learners_progress[0];
+      const fallbackLearnerId = fallbackRecord?.learner_id;
+      records =
+        fallbackLearnerId != null
+          ? learnerProgressData.learners_progress.filter(
+              (lp) => lp && lp.learner_id === fallbackLearnerId
+            )
+          : fallbackRecord
+            ? [fallbackRecord]
+            : [];
+    }
+
+    for (const record of records) {
+      if (Array.isArray(record?.modules_progress)) {
+        for (const mp of record.modules_progress) {
+          if (!mp || mp.module_id == null || mp.module_id === "") continue;
+          const incomingStatus = mp.status || "NOT STARTED";
+          const incomingBd = mp.bd_training || null;
+          const existing = map[mp.module_id];
+
+          if (!existing) {
+            map[mp.module_id] = {
+              isCompleted: incomingStatus === "COMPLETED",
+              status: incomingStatus,
+              bdTraining: incomingBd,
+            };
+          } else {
+            const bestStatus =
+              (statusRank[incomingStatus] ?? 0) > (statusRank[existing.status] ?? 0)
+                ? incomingStatus
+                : existing.status;
+            map[mp.module_id] = {
+              isCompleted: bestStatus === "COMPLETED",
+              status: bestStatus,
+              bdTraining: pickBestBdTraining(existing.bdTraining, incomingBd),
+            };
+          }
+        }
       }
     }
     return map;
@@ -165,9 +223,11 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
       .sort((a, b) => (a.order || 0) - (b.order || 0));
 
     const openModuleViewer = (mod) => {
-      // Assigned learners need the module viewer to request an LMS-signed launch.
-      if (isAdminPreview && (mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
-        setBdDeskLaunchUrl(APPROVED_BD_DESK_URL);
+      if ((mod?.external_training_url || "").trim() === APPROVED_BD_DESK_URL) {
+        setBdDeskLaunchTarget({
+          url: APPROVED_BD_DESK_URL,
+          moduleId: isAdminPreview ? null : mod.id,
+        });
         return;
       }
       const targetCourseId = parentCourse?.id || mod.course || "";
@@ -217,7 +277,10 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
         ) : (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: "20px" }}>
             {levelModules.map((mod) => {
-              const isCompleted = Boolean(moduleCompletionMap[mod.id]);
+              const modProg = moduleProgressMap[mod.id];
+              const isCompleted = Boolean(modProg?.isCompleted);
+              const isInProgress = !isCompleted && modProg?.status === "IN PROGRESS";
+              const bdTraining = modProg?.bdTraining || null;
 
               return (
                 <div
@@ -242,7 +305,7 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                   }}
                 >
                   <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
                       {isCompleted ? (
                         <span
                           className="badge badge-success"
@@ -256,6 +319,16 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                         >
                           Completed
                         </span>
+                      ) : isInProgress ? (
+                        <span
+                          className="badge badge-info"
+                          style={{
+                            fontSize: "11px",
+                            fontWeight: "600",
+                          }}
+                        >
+                          In Progress
+                        </span>
                       ) : (
                         <span
                           className="badge badge-secondary"
@@ -268,6 +341,11 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                           }}
                         >
                           Not Completed
+                        </span>
+                      )}
+                      {bdTraining && (
+                        <span style={{ fontSize: "11px", color: "var(--text-secondary)", fontWeight: "500" }}>
+                          {bdTraining.lessons_passed}/{bdTraining.lesson_count} lessons
                         </span>
                       )}
                     </div>
@@ -297,9 +375,10 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
           </div>
         )}
         <BdDeskLaunchDialog
-          open={Boolean(bdDeskLaunchUrl)}
-          url={bdDeskLaunchUrl}
-          onClose={() => setBdDeskLaunchUrl(null)}
+          open={Boolean(bdDeskLaunchTarget)}
+          url={bdDeskLaunchTarget?.url || null}
+          moduleId={bdDeskLaunchTarget?.moduleId || null}
+          onClose={() => setBdDeskLaunchTarget(null)}
         />
       </div>
     );
@@ -414,10 +493,34 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
         >
           {activeLevels.map((lvl) => {
             const categoryName = (lvl.name || "").trim() || lvl.course_name || "Training Course";
-            const levelMods = modules.filter((m) => m.level === lvl.id);
+            const levelMods = [];
+            const seenModuleIds = new Set();
+            for (const m of modules) {
+              if (m && m.id != null && m.level === lvl.id && !seenModuleIds.has(m.id)) {
+                seenModuleIds.add(m.id);
+                levelMods.push(m);
+              }
+            }
             const totalModules = levelMods.length;
-            const completedCount = levelMods.filter((m) => moduleCompletionMap[m.id]).length;
-            const progressPct = totalModules > 0 ? Math.round((completedCount / totalModules) * 100) : 0;
+            let completedCount = 0;
+            let partialUnits = 0;
+            let levelBdTraining = null;
+            levelMods.forEach((m) => {
+              const mp = moduleProgressMap[m.id];
+              if (mp?.isCompleted) {
+                completedCount += 1;
+              } else if (mp?.bdTraining) {
+                const rawLessonPct = Number(mp.bdTraining.lesson_percentage);
+                const lessonPct = Number.isFinite(rawLessonPct) ? rawLessonPct : 0;
+                partialUnits += Math.min(1, Math.max(0, lessonPct / 100));
+                if (!levelBdTraining) {
+                  levelBdTraining = mp.bdTraining;
+                }
+              }
+            });
+            const progressPct = totalModules > 0
+              ? Math.round(((completedCount + partialUnits) / totalModules) * 10000) / 100
+              : 0;
 
             return (
               <div
@@ -484,6 +587,11 @@ export default function LearnerCoursesTab({ initialSelectedCourse = null, onClea
                         {progressPct}% Complete
                       </strong>
                     </div>
+                    {levelBdTraining && (
+                      <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginBottom: "6px" }}>
+                        {levelBdTraining.lessons_passed}/{levelBdTraining.lesson_count} lessons
+                      </div>
+                    )}
                     {/* Visual Progress Bar */}
                     <div
                       style={{

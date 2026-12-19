@@ -806,6 +806,7 @@ class TrainingAssignmentSerializer(serializers.ModelSerializer):
         learner_group = attrs.get("learner_group", getattr(self.instance, "learner_group", None))
         candidate_type = attrs.get("candidate_type", getattr(self.instance, "candidate_type", None))
         learner = attrs.get("learner", getattr(self.instance, "learner", None))
+        trainer = attrs.get("trainer", getattr(self.instance, "trainer", None))
 
         # Check curriculum target: exactly one required
         targets = [bool(course), bool(level), bool(module)]
@@ -819,12 +820,12 @@ class TrainingAssignmentSerializer(serializers.ModelSerializer):
                 {"curriculum_target": "A training assignment cannot target Course, Level, or Module simultaneously. Specify exactly one target."}
             )
 
-        # Check recipient: exactly one required
+        # Check recipient: either one learner recipient or a direct Trainer allocation
         recipients = [bool(learner_group), bool(candidate_type), bool(learner)]
         recipient_count = sum(recipients)
-        if recipient_count == 0:
+        if recipient_count == 0 and not trainer:
             raise serializers.ValidationError(
-                {"recipient": "A training assignment must specify exactly one recipient: a Learner Group, a Candidate Type, or an Individual Learner."}
+                {"recipient": "A training assignment must specify a recipient: a Learner Group, a Candidate Type, an Individual Learner, or a Trainer."}
             )
         if recipient_count > 1:
             raise serializers.ValidationError(
@@ -852,7 +853,13 @@ class TrainingAssignmentSerializer(serializers.ModelSerializer):
             target_filter["module"] = module
 
         recipient_filter = {}
-        if learner_group:
+        is_direct_trainer = recipient_count == 0 and bool(trainer)
+        if is_direct_trainer:
+            recipient_filter["trainer"] = trainer
+            recipient_filter["learner_group__isnull"] = True
+            recipient_filter["candidate_type__isnull"] = True
+            recipient_filter["learner__isnull"] = True
+        elif learner_group:
             recipient_filter["learner_group"] = learner_group
         elif candidate_type:
             recipient_filter["candidate_type"] = candidate_type
@@ -863,6 +870,10 @@ class TrainingAssignmentSerializer(serializers.ModelSerializer):
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():
+            if is_direct_trainer:
+                raise serializers.ValidationError(
+                    {"non_field_errors": ["This course is already allocated to this trainer. No duplicate was created."]}
+                )
             raise serializers.ValidationError(
                 {"non_field_errors": ["An assignment with this exact curriculum target and recipient already exists."]}
             )

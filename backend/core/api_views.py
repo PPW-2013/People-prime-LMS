@@ -3563,7 +3563,15 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
         latest_attempt_completed = bool(latest_attempt_obj and latest_attempt_obj.is_completed)
         latest_score = latest_attempt_obj.score if latest_attempt_obj else None
 
-        if is_tested_module:
+        bd_entry = training_progress([target_learner], [module.id]).get((target_learner.id, module.id))
+        bd_training_summary = bd_entry.summary() if bd_entry else None
+
+        if bd_entry is not None:
+            is_tested_module = True
+            is_completed = bd_entry.completed
+            has_passed = bd_entry.completed
+            result_status = "PASS" if bd_entry.completed else "IN_PROGRESS"
+        elif is_tested_module:
             is_completed = has_passed
             if has_passed:
                 result_status = "PASS"
@@ -3579,7 +3587,7 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
 
         # Retake eligibility: if already passed, retakes are locked/not needed
         can_retake = False
-        if is_tested_module:
+        if bd_entry is None and is_tested_module:
             if not has_passed and latest_attempt_completed:
                 # Check submodule review rules
                 published_submodules = list(Submodule.objects.filter(module=module, status=PublicationStatus.PUBLISHED))
@@ -3615,6 +3623,7 @@ class ModuleQuestionResponseViewSet(viewsets.ModelViewSet):
             "total_answered_questions": all_answered_count,
             "latest_attempt": latest_attempt,
             "attempts": attempts_list,
+            "bd_training": bd_training_summary,
         })
 
     @action(detail=False, methods=["get"], url_path="retake-eligibility")
@@ -4033,26 +4042,28 @@ def _get_distinct_assigned_modules_for_learner(learner):
     ).select_related("course", "level").distinct()
 
 
-def _calculate_learner_progress_metrics(learner, assigned_modules):
+def _calculate_learner_progress_metrics(learner, assigned_modules, *, bd_progress=None):
     """
     Calculates completion metrics for *learner* across *assigned_modules*.
-    Uses the verified Step 3.4 rule:
-        is_completed = (total_required > 0 and answered_count == total_required)
+    Uses the verified Step 3.4 rule for regular modules and reuses
+    bd_training_reports.training_progress() for BD Desk Training modules.
+    Pass a pre-fetched *bd_progress* mapping when iterating over multiple learners
+    to avoid N+1 queries on BDDeskAttempt.
     Returns:
         total_assigned: int
         completed_count: int
         pending_count: int
-        percentage: float (rounded to 1 decimal place)
+        percentage: float
         module_details: list of dicts with per-module progress
     """
-    if isinstance(assigned_modules, list):
-        total_assigned = len(assigned_modules)
-    else:
-        total_assigned = assigned_modules.count()
+    assigned_modules_list = list(assigned_modules)
+    total_assigned = len(assigned_modules_list)
     if total_assigned == 0:
         return 0, 0, 0, 0.0, []
 
-    module_ids = [m.id for m in assigned_modules]
+    module_ids = [m.id for m in assigned_modules_list]
+    if bd_progress is None:
+        bd_progress = training_progress([learner], module_ids)
 
     # Pre-fetch all active required questions for these modules
     required_questions = ModuleQuestion.objects.filter(
@@ -4100,24 +4111,36 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
     ).values_list("module_id", flat=True))
 
     completed_count = 0
+    partial_progress = 0.0
     module_details = []
 
-    for m in assigned_modules:
+    for m in assigned_modules_list:
         req_q_set = module_req_q_map.get(m.id, set())
         total_required = len(req_q_set)
         answered_required = len(req_q_set.intersection(answered_q_set))
 
-        # Consistent assessment classification:
-        # A module is an assessment if it has >= 5 required questions, has active MCQ questions, or has previous attempts
-        is_tested = (total_required >= 5) or (m.id in mcq_module_ids) or (m.id in attempted_module_ids)
-
-        if is_tested:
-            best_info = module_best_score_map.get(m.id)
-            best_sc = best_info[0] if best_info else None
-            tot_p = int(best_info[1]) if (best_info and best_info[1]) else (total_required or 5)
-            is_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id), graded_result=best_info[2] if best_info else None)
+        bd = bd_progress.get((learner.id, m.id))
+        if bd is not None:
+            is_completed = bd.completed
+            is_in_progress = not bd.completed
+            mod_partial = 0.0 if bd.completed else bd.fraction
+            partial_progress += mod_partial
+            bd_summary = bd.summary()
         else:
-            is_completed = (total_required > 0 and answered_required == total_required)
+            # Consistent assessment classification:
+            # A module is an assessment if it has >= 5 required questions, has active MCQ questions, or has previous attempts
+            is_tested = (total_required >= 5) or (m.id in mcq_module_ids) or (m.id in attempted_module_ids)
+
+            if is_tested:
+                best_info = module_best_score_map.get(m.id)
+                best_sc = best_info[0] if best_info else None
+                tot_p = int(best_info[1]) if (best_info and best_info[1]) else (total_required or 5)
+                is_completed = is_assessment_passed(best_sc, tot_p, passing_ratio=get_module_passing_ratio(m.id), graded_result=best_info[2] if best_info else None)
+            else:
+                is_completed = (total_required > 0 and answered_required == total_required)
+            is_in_progress = (not is_completed) and (answered_required > 0 or m.id in attempted_module_ids)
+            mod_partial = 0.0
+            bd_summary = None
 
         if is_completed:
             completed_count += 1
@@ -4143,10 +4166,13 @@ def _calculate_learner_progress_metrics(learner, assigned_modules):
             "total_required_questions": total_required,
             "answered_required_questions": answered_required,
             "is_completed": is_completed,
+            "is_in_progress": is_in_progress,
+            "partial_progress": mod_partial,
+            "bd_training": bd_summary,
         })
 
     pending_count = total_assigned - completed_count
-    percentage = round((completed_count / total_assigned) * 100.0, 1)
+    percentage = round(((completed_count + partial_progress) / total_assigned) * 100.0, 2 if partial_progress else 1)
 
     return total_assigned, completed_count, pending_count, percentage, module_details
 
@@ -4220,18 +4246,33 @@ class TrainerLearnerOverviewViewSet(viewsets.ViewSet):
             else None
         )
 
+        learners_list = list(learners_qs)
+        learner_modules_map = {}
+        all_module_ids = set()
+        for learner in learners_list:
+            assigned_modules = _get_distinct_assigned_modules_for_learner(learner)
+            if trainer_allowed_module_ids is not None:
+                assigned_modules = assigned_modules.filter(id__in=trainer_allowed_module_ids)
+            mods_list = list(assigned_modules)
+            learner_modules_map[learner.id] = mods_list
+            all_module_ids.update(m.id for m in mods_list)
+
+        bd_progress = training_progress(learners_list, all_module_ids) if (learners_list and all_module_ids) else {}
+
         results = []
-        for learner in learners_qs:
+        for learner in learners_list:
             # Assigned groups names
             learner_groups = trainer_groups.filter(
                 memberships__learner=learner,
                 memberships__is_active=True,
             ).values_list("name", flat=True)
 
-            assigned_modules = _get_distinct_assigned_modules_for_learner(learner)
-            if trainer_allowed_module_ids is not None:
-                assigned_modules = assigned_modules.filter(id__in=trainer_allowed_module_ids)
-            tot, comp, pend, pct, _ = _calculate_learner_progress_metrics(learner, assigned_modules)
+            assigned_modules = learner_modules_map[learner.id]
+            tot, comp, pend, pct, module_details = _calculate_learner_progress_metrics(
+                learner, assigned_modules, bd_progress=bd_progress
+            )
+            in_progress_mods = sum(1 for item in module_details if item.get("is_in_progress"))
+            bd_training_list = [item["bd_training"] for item in module_details if item.get("bd_training")]
 
             # Build representation matching LearnerProgressOverviewSerializer
             learner_name = learner.get_full_name().strip() or learner.username
@@ -4243,8 +4284,10 @@ class TrainerLearnerOverviewViewSet(viewsets.ViewSet):
                 "assigned_groups": list(learner_groups),
                 "total_assigned_modules": tot,
                 "completed_modules": comp,
+                "in_progress_modules": in_progress_mods,
                 "pending_modules": pend,
                 "completion_percentage": pct,
+                "bd_training": bd_training_list,
             })
 
         return Response({"learners": results})
@@ -4288,6 +4331,7 @@ class TrainerLearnerOverviewViewSet(viewsets.ViewSet):
             assigned_modules = assigned_modules.filter(id__in=trainer_allowed_module_ids)
         tot, comp, pend, pct, module_details = _calculate_learner_progress_metrics(learner, assigned_modules)
 
+        in_progress_mods = sum(1 for item in module_details if item.get("is_in_progress"))
         learner_name = learner.get_full_name().strip() or learner.username
         data = {
             "learner": {
@@ -4300,6 +4344,7 @@ class TrainerLearnerOverviewViewSet(viewsets.ViewSet):
             "progress": {
                 "total_assigned_modules": tot,
                 "completed_modules": comp,
+                "in_progress_modules": in_progress_mods,
                 "pending_modules": pend,
                 "completion_percentage": pct,
             },
@@ -4314,6 +4359,8 @@ class TrainerLearnerOverviewViewSet(viewsets.ViewSet):
                     "total_required_questions": item["total_required_questions"],
                     "answered_required_questions": item["answered_required_questions"],
                     "is_completed": item["is_completed"],
+                    "is_in_progress": item["is_in_progress"],
+                    "bd_training": item["bd_training"],
                 }
                 for item in module_details
             ],
@@ -4395,6 +4442,15 @@ class AdminOversightViewSet(viewsets.ViewSet):
                     in_progress_learner_ids.add(learner_id)
                     break
 
+        # Bulk-fetch BD Desk Training progress once for all learners & modules (avoids N+1 queries)
+        all_bd_progress = training_progress(
+            User.objects.filter(role=User.Role.LEARNER),
+            Module.objects.values_list("id", flat=True),
+        )
+        for (learner_id, _mod_id), bd in all_bd_progress.items():
+            if not bd.completed:
+                in_progress_learner_ids.add(learner_id)
+
         in_progress_learners_count = len(in_progress_learner_ids)
 
         # Active learners with active group memberships
@@ -4408,15 +4464,19 @@ class AdminOversightViewSet(viewsets.ViewSet):
         # Calculate overall system completion rate across all active learners with assignments
         total_assigned_sum = 0
         total_completed_sum = 0
+        total_partial_sum = 0.0
 
         for learner in active_learners_qs:
             assigned_mods = _get_distinct_assigned_modules_for_learner(learner)
-            tot, comp, _, _, _ = _calculate_learner_progress_metrics(learner, assigned_mods)
+            tot, comp, _, _, module_details = _calculate_learner_progress_metrics(
+                learner, assigned_mods, bd_progress=all_bd_progress
+            )
             total_assigned_sum += tot
             total_completed_sum += comp
+            total_partial_sum += sum(item.get("partial_progress", 0.0) for item in module_details)
 
         system_wide_completion_rate = (
-            round((total_completed_sum / total_assigned_sum) * 100.0, 1)
+            round(((total_completed_sum + total_partial_sum) / total_assigned_sum) * 100.0, 2 if total_partial_sum else 1)
             if total_assigned_sum > 0
             else 0.0
         )
@@ -4662,6 +4722,7 @@ class AdminOversightViewSet(viewsets.ViewSet):
 
         # 3. Identify all in-progress learner-module pairs
         in_progress_pairs = []
+        seen_pairs = set()
         distinct_learner_ids = set()
         needed_learner_ids = set()
         needed_module_ids = set()
@@ -4676,6 +4737,7 @@ class AdminOversightViewSet(viewsets.ViewSet):
                 has_started = len(answered_q_set) > 0
 
                 if has_started and not is_completed:
+                    seen_pairs.add((learner_id, mod_id))
                     distinct_learner_ids.add(learner_id)
                     needed_learner_ids.add(learner_id)
                     needed_module_ids.add(mod_id)
@@ -4688,6 +4750,26 @@ class AdminOversightViewSet(viewsets.ViewSet):
                         "completion_percentage": pct,
                         "last_activity": learner_mod_last_activity[learner_id].get(mod_id),
                     })
+
+        # Include learners with active, incomplete BD Desk Training lesson activity (bulk-fetched once)
+        all_bd_progress = training_progress(
+            User.objects.filter(role=User.Role.LEARNER),
+            Module.objects.values_list("id", flat=True),
+        )
+        for (learner_id, mod_id), bd in all_bd_progress.items():
+            if not bd.completed and (learner_id, mod_id) not in seen_pairs:
+                seen_pairs.add((learner_id, mod_id))
+                distinct_learner_ids.add(learner_id)
+                needed_learner_ids.add(learner_id)
+                needed_module_ids.add(mod_id)
+                in_progress_pairs.append({
+                    "learner_id": learner_id,
+                    "module_id": mod_id,
+                    "total_required_questions": 0,
+                    "answered_required_questions": 0,
+                    "completion_percentage": bd.summary()["lesson_percentage"],
+                    "last_activity": bd.latest.completed_at,
+                })
 
         # 4. Bulk fetch Users and Modules to eliminate N+1 queries
         users_by_id = {u.id: u for u in User.objects.filter(id__in=needed_learner_ids)}
@@ -6419,7 +6501,7 @@ class ReportsViewSet(viewsets.ViewSet):
                             mod_status = "NOT STARTED"
                             not_start_count += 1
 
-                        score_disp = f"{int(best_score) if best_score.is_integer() else best_score}/{int(tot_possible) if tot_possible.is_integer() else tot_possible}" if best_score is not None else "â€”"
+                        score_disp = f"{int(best_score) if best_score.is_integer() else best_score}/{int(tot_possible) if tot_possible.is_integer() else tot_possible}" if best_score is not None else "\u2014"
                         last_attempt_time = latest_att.completed_at or latest_att.started_at if latest_att else None
 
                         ar_list.append({
@@ -6448,8 +6530,8 @@ class ReportsViewSet(viewsets.ViewSet):
                         else:
                             mod_status = "NOT STARTED"
                             not_start_count += 1
-                        res = "â€”"
-                        score_disp = "â€”"
+                        res = "\u2014"
+                        score_disp = "\u2014"
 
                     modules_prog_list.append({
                         "module_id": m.id,

@@ -475,6 +475,41 @@ class TrainingAssignment(models.Model):
                 condition=models.Q(module__isnull=False, learner__isnull=False),
                 name="unique_assign_module_learner",
             ),
+
+            # 4. Direct Trainer Target Combinations (no group / candidate_type / learner recipient)
+            models.UniqueConstraint(
+                fields=["course", "trainer"],
+                condition=models.Q(
+                    course__isnull=False,
+                    trainer__isnull=False,
+                    learner_group__isnull=True,
+                    candidate_type__isnull=True,
+                    learner__isnull=True,
+                ),
+                name="unique_assign_course_trainer_direct",
+            ),
+            models.UniqueConstraint(
+                fields=["level", "trainer"],
+                condition=models.Q(
+                    level__isnull=False,
+                    trainer__isnull=False,
+                    learner_group__isnull=True,
+                    candidate_type__isnull=True,
+                    learner__isnull=True,
+                ),
+                name="unique_assign_level_trainer_direct",
+            ),
+            models.UniqueConstraint(
+                fields=["module", "trainer"],
+                condition=models.Q(
+                    module__isnull=False,
+                    trainer__isnull=False,
+                    learner_group__isnull=True,
+                    candidate_type__isnull=True,
+                    learner__isnull=True,
+                ),
+                name="unique_assign_module_trainer_direct",
+            ),
         ]
 
     def clean(self):
@@ -486,11 +521,11 @@ class TrainingAssignment(models.Model):
         if target_count > 1:
             raise ValidationError("A training assignment cannot target a Course, Level, or Module simultaneously. Specify exactly one target.")
 
-        # Enforce exactly one recipient type
+        # Enforce recipient: either one learner recipient (Group/CandidateType/Learner) or a direct Trainer
         recipients = [bool(self.learner_group), bool(self.candidate_type), bool(self.learner)]
         recipient_count = sum(recipients)
-        if recipient_count == 0:
-            raise ValidationError("A training assignment must specify exactly one recipient: a Learner Group, a Candidate Type, or an Individual Learner.")
+        if recipient_count == 0 and not self.trainer:
+            raise ValidationError("A training assignment must specify a recipient: a Learner Group, a Candidate Type, an Individual Learner, or a Trainer.")
         if recipient_count > 1:
             raise ValidationError("A training assignment cannot target an individual learner, a group, or a candidate type simultaneously. Specify exactly one recipient.")
 
